@@ -17786,6 +17786,149 @@ fn focused_collapsed_acme_title_does_not_show_terminal_cursor() {
 }
 
 #[test]
+fn collapsed_acme_pane_ignores_content_mouse_actions() {
+    let client_id = 1;
+    let pane_id = PaneId::Terminal(1);
+    for terminal_mode in ["", "\u{1b}[?1049h", "\u{1b}[?1003;1006h"] {
+        for focus_collapsed in [false, true] {
+            let mut tab = tab_with_collapsed_acme_pane();
+            tab.handle_pty_bytes(1, terminal_mode.as_bytes().to_vec()).unwrap();
+            if focus_collapsed {
+                tab.focus_pane_with_id(pane_id, false, false, client_id).unwrap();
+            }
+            let geom = pane_geometries(&tab)[&pane_id];
+            assert_eq!(geom.rows.as_usize(), 1);
+            let position = Position::new(geom.y as i32, (geom.x + 4) as u16);
+            tab.get_pane_with_id_mut(pane_id).unwrap().scroll_up(3, client_id);
+            let scroll_before = tab.get_pane_with_id(pane_id).unwrap().scroll_position();
+            let geoms_before = pane_geometries(&tab);
+            let active_before = tab.get_active_pane_id(client_id);
+            let (to_pty_writer, pty_writes) = channels::unbounded();
+            tab.senders.replace_to_pty_writer(SenderWithContext::new(to_pty_writer));
+            let (to_screen, screen_events) = channels::unbounded();
+            tab.senders.to_screen = Some(SenderWithContext::new(to_screen));
+
+            for event in [
+                MouseEvent::new_scroll_up_event(position),
+                MouseEvent::new_scroll_down_event(position),
+                MouseEvent::new_scroll_left_event(position),
+                MouseEvent::new_scroll_right_event(position),
+                MouseEvent::new_alt_scroll_up_event(position),
+                MouseEvent::new_alt_scroll_down_event(position),
+                MouseEvent::new_ctrl_scroll_up_event(position),
+                MouseEvent::new_ctrl_scroll_down_event(position),
+                MouseEvent::new_middle_press_event(position),
+                MouseEvent::new_middle_motion_event(position),
+                MouseEvent::new_middle_release_event(position),
+                MouseEvent::new_right_press_event(position),
+                MouseEvent::new_right_release_event(position),
+                MouseEvent::new_left_motion_event(position),
+                MouseEvent::new_left_release_event(position),
+                MouseEvent::new_buttonless_motion(position),
+            ] {
+                tab.handle_mouse_event_with_passthrough(&event, client_id, Some(pane_id)).unwrap();
+                assert_eq!(tab.get_pane_with_id(pane_id).unwrap().scroll_position(), scroll_before);
+                assert_eq!(pane_geometries(&tab), geoms_before);
+                assert_eq!(tab.get_active_pane_id(client_id), active_before);
+                assert!(tab.selecting_with_mouse_in_pane.is_none());
+                assert!(tab.acme_context_menus.is_empty());
+            }
+            tab.handle_scrollwheel_up(&position, 3, client_id).unwrap();
+            assert_eq!(tab.get_pane_with_id(pane_id).unwrap().scroll_position(), scroll_before);
+            tab.handle_scrollwheel_down(&position, 3, client_id).unwrap();
+            assert_eq!(tab.get_pane_with_id(pane_id).unwrap().scroll_position(), scroll_before);
+            assert!(pty_writes.try_recv().is_err());
+            assert!(screen_events.try_recv().is_err());
+            assert!(!tab.query_mouse_hover_pane_id().contains_key(&client_id));
+        }
+    }
+}
+
+#[test]
+fn collapsed_stack_entries_ignore_content_input_but_still_focus_on_click() {
+    let client_id = 1;
+    let pane_id = PaneId::Terminal(1);
+    for stack_list in [false, true] {
+        for frame_style in [PaneFrameStyle::Full, PaneFrameStyle::Titles, PaneFrameStyle::None] {
+            let mut tab = create_new_tab_with_stacked_pane_list(
+                Size { cols: 120, rows: 24 }, ModeInfo::default(), stack_list, None,
+            );
+            tab.handle_pty_bytes(1, (0..50).map(|i| format!("line {i}\r\n")).collect::<String>().into_bytes()).unwrap();
+            tab.new_pane(
+                PaneId::Terminal(2), None, None, false, true,
+                NewPanePlacement::Stacked { pane_id_to_stack_under: None, borderless: None },
+                Some(client_id), None,
+            ).unwrap();
+            tab.set_pane_frames(frame_style);
+            tab.update_mouse_click_through(true);
+            tab.update_focus_follows_mouse(true);
+            assert_eq!(tab.pane_is_hidden_stack_list_member(&pane_id), stack_list);
+            let geom = if stack_list {
+                tab.get_pane_with_id(PaneId::Terminal(2)).unwrap().current_geom()
+            } else {
+                tab.get_pane_with_id(pane_id).unwrap().current_geom()
+            };
+            let position = Position::new(geom.y as i32, (geom.x + 4) as u16);
+            let scroll_before = tab.get_pane_with_id(pane_id).unwrap().scroll_position();
+            for event in [
+                MouseEvent::new_scroll_up_event(position),
+                MouseEvent::new_scroll_down_event(position),
+                MouseEvent::new_alt_scroll_up_event(position),
+                MouseEvent::new_ctrl_scroll_up_event(position),
+                MouseEvent::new_middle_press_event(position),
+                MouseEvent::new_right_press_event(position),
+                MouseEvent::new_buttonless_motion(position),
+            ] {
+                tab.handle_mouse_event(&event, client_id).unwrap();
+                assert_eq!(tab.get_pane_with_id(pane_id).unwrap().scroll_position(), scroll_before);
+                assert_eq!(tab.get_active_pane_id(client_id), Some(PaneId::Terminal(2)));
+                assert!(tab.selecting_with_mouse_in_pane.is_none());
+                assert!(tab.acme_context_menus.is_empty());
+            }
+            tab.handle_scrollwheel_up(&position, 3, client_id).unwrap();
+            assert_eq!(tab.get_pane_with_id(pane_id).unwrap().scroll_position(), scroll_before);
+            tab.update_focus_follows_mouse(false);
+            left_click(&mut tab, position, client_id);
+            assert_eq!(tab.get_active_pane_id(client_id), Some(pane_id));
+            assert!(tab.selecting_with_mouse_in_pane.is_none());
+        }
+    }
+}
+
+#[test]
+fn expanded_acme_content_still_scrolls_and_pastes() {
+    let client_id = 1;
+    let pane_id = PaneId::Terminal(2);
+    let mut tab = tab_with_collapsed_acme_pane();
+    tab.handle_pty_bytes(2, (0..50).map(|i| format!("line {i}\r\n")).collect::<String>().into_bytes()).unwrap();
+    let pane = tab.get_pane_with_id(pane_id).unwrap();
+    let content_position = Position::new((pane.get_content_y() + 1) as i32, (pane.get_content_x() + 4) as u16);
+    let title_position = Position::new(pane.y() as i32, (pane.x() + 4) as u16);
+    tab.handle_mouse_event(&MouseEvent::new_scroll_up_event(content_position), client_id).unwrap();
+    assert!(tab.get_pane_with_id(pane_id).unwrap().is_scrolled());
+    tab.handle_mouse_event(&MouseEvent::new_scroll_down_event(content_position), client_id).unwrap();
+    assert!(!tab.get_pane_with_id(pane_id).unwrap().is_scrolled());
+    let (to_screen, screen_events) = channels::unbounded();
+    tab.senders.to_screen = Some(SenderWithContext::new(to_screen));
+    tab.handle_mouse_event(&MouseEvent::new_middle_press_event(title_position), client_id).unwrap();
+    assert!(screen_events.try_recv().is_err());
+    tab.handle_mouse_event(&MouseEvent::new_middle_press_event(content_position), client_id).unwrap();
+    assert!(matches!(screen_events.try_recv().unwrap().0, ScreenInstruction::PasteFromHostClipboard(id) if id == pane_id));
+}
+
+fn tab_with_collapsed_acme_pane() -> Tab {
+    let client_id = 1;
+    let mut tab = create_new_tab(Size { cols: 120, rows: 24 }, ModeInfo::default());
+    tab.set_pane_frames(PaneFrameStyle::Titles);
+    tab.handle_pty_bytes(1, (0..50).map(|i| format!("line {i}\r\n")).collect::<String>().into_bytes()).unwrap();
+    tab.new_pane(
+        PaneId::Terminal(2), None, None, false, true, NewPanePlacement::AcmePane, Some(client_id), None,
+    ).unwrap();
+    tab.acme_maximize_pane(client_id);
+    tab
+}
+
+#[test]
 fn hovering_collapsed_acme_title_does_not_set_hover_state() {
     let size = Size {
         cols: 120,

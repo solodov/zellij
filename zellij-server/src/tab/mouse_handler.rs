@@ -742,6 +742,7 @@ struct ClickedPaneDetails {
     frame_intercepted: bool,
     edge: Option<PaneEdge>,
     is_acme_title: bool,
+    is_collapsed: bool,
     is_floating: bool,
     terminal_wants_mouse: bool,
 }
@@ -1044,7 +1045,9 @@ impl MouseHandler {
             Some(pane_id) => pane_id,
             None => return Ok(None),
         };
-        if !tab.pane_has_guest_modal_for_client(pane_id, client_id) {
+        if Self::pane_is_collapsed(tab, pane_id)
+            || !tab.pane_has_guest_modal_for_client(pane_id, client_id)
+        {
             return Ok(None);
         }
         let hit_option = if event.event_type == MouseEventType::Release && event.left {
@@ -1198,18 +1201,19 @@ impl MouseHandler {
         client_id: ClientId,
     ) -> Option<ClickedPaneDetails> {
         let is_floating = tab.floating_panes.panes_contain(&pane_id);
-        let is_hidden_stack_list_member = tab.pane_is_hidden_stack_list_member(&pane_id);
+        let is_collapsed = Self::pane_is_collapsed(tab, pane_id);
         let (on_frame, frame_intercepted, default_edge, terminal_wants_mouse) = {
             let pane = Self::get_pane_at(tab, position, false).ok()??;
-            let on_frame = !is_hidden_stack_list_member && pane.position_is_on_frame(position);
-            let frame_intercepted =
-                on_frame && pane.intercept_mouse_event_on_frame(event, client_id);
-            let default_edge = if on_frame {
+            let on_frame = is_collapsed || pane.position_is_on_frame(position);
+            let frame_intercepted = !is_collapsed
+                && on_frame
+                && pane.intercept_mouse_event_on_frame(event, client_id);
+            let default_edge = if on_frame && !is_collapsed {
                 pane.get_edge_at_position(position)
             } else {
                 None
             };
-            let terminal_wants_mouse = if Some(pane_id) == active_pane_id {
+            let terminal_wants_mouse = if !on_frame && Some(pane_id) == active_pane_id {
                 let relative_position = pane.relative_position(position);
                 pane.mouse_left_click(&relative_position, false).is_some()
             } else {
@@ -1243,6 +1247,7 @@ impl MouseHandler {
             frame_intercepted: frame_intercepted && !acme_title_hit,
             edge,
             is_acme_title: acme_title_hit,
+            is_collapsed,
             is_floating,
             terminal_wants_mouse: terminal_wants_mouse && !acme_title_hit,
         })
@@ -2517,6 +2522,17 @@ impl MouseHandler {
             });
         }
 
+        let pane_is_collapsed = ctx
+            .clicked_pane
+            .as_ref()
+            .map(|details| details.is_collapsed)
+            .unwrap_or(false);
+        if pane_is_collapsed
+            && (event.wheel_up || event.wheel_down || event.wheel_left || event.wheel_right)
+        {
+            return Ok(MouseAction::NoAction);
+        }
+
         if ctx.input_mode == InputMode::Search && event.event_type == MouseEventType::Press {
             if let Some(details) = &ctx.clicked_pane {
                 if !details.on_frame && matches!(details.pane_id, PaneId::Terminal(_)) {
@@ -2749,6 +2765,12 @@ impl MouseHandler {
                 if details.is_acme_title {
                     return Ok(MouseAction::NoAction);
                 }
+                if details.is_collapsed {
+                    return Ok(MouseAction::FocusPane {
+                        pane_id: details.pane_id,
+                        position: event.position,
+                    });
+                }
             }
 
             if is_active_pane {
@@ -2801,6 +2823,9 @@ impl MouseHandler {
             let Some(details) = &ctx.clicked_pane else {
                 return Ok(MouseAction::NoAction);
             };
+            if details.on_frame {
+                return Ok(MouseAction::NoAction);
+            }
             let is_active_pane = Some(details.pane_id) == ctx.active_pane_id;
             if details.terminal_wants_mouse {
                 if is_active_pane {
@@ -2841,7 +2866,7 @@ impl MouseHandler {
             && !event.right
             && !event.middle;
         if is_buttonless_motion {
-            if ctx.acme_title_pane_id.is_some() {
+            if ctx.acme_title_pane_id.is_some() || pane_is_collapsed {
                 return Ok(MouseAction::UpdateHover {
                     pane_id: None,
                     position: None,
@@ -2956,6 +2981,12 @@ impl MouseHandler {
             format!("failed to handle scrollwheel up at position {point:?} for client {client_id}")
         };
 
+        let pane_id = Self::get_pane_at(tab, point, false)
+            .with_context(err_context)?
+            .map(|pane| pane.pid());
+        if pane_id.map(|id| Self::pane_is_collapsed(tab, id)).unwrap_or(false) {
+            return Ok(MouseEffect::default());
+        }
         if let Some(pane) = Self::get_pane_at(tab, point, false).with_context(err_context)? {
             let relative_position = pane.relative_position(point);
             if let Some(mouse_event) = pane.mouse_scroll_up(&relative_position) {
@@ -2986,6 +3017,12 @@ impl MouseHandler {
             )
         };
 
+        let pane_id = Self::get_pane_at(tab, point, false)
+            .with_context(err_context)?
+            .map(|pane| pane.pid());
+        if pane_id.map(|id| Self::pane_is_collapsed(tab, id)).unwrap_or(false) {
+            return Ok(MouseEffect::default());
+        }
         if let Some(pane) = Self::get_pane_at(tab, point, false).with_context(err_context)? {
             let relative_position = pane.relative_position(point);
             if let Some(mouse_event) = pane.mouse_scroll_down(&relative_position) {
@@ -3137,6 +3174,19 @@ impl MouseHandler {
         Ok(MouseEffect::state_changed())
     }
 
+    /// Whether a pane is represented only by a title or a hidden stack-list entry.
+    fn pane_is_collapsed(tab: &Tab, pane_id: PaneId) -> bool {
+        if tab.pane_is_hidden_stack_list_member(&pane_id) {
+            return true;
+        }
+        tab.get_pane_with_id(pane_id)
+            .map(|pane| {
+                let geom = pane.current_geom();
+                pane.get_content_rows() == 0 || (geom.is_stacked() && geom.rows.is_fixed())
+            })
+            .unwrap_or(false)
+    }
+
     fn get_pane_at<'a>(
         tab: &'a mut Tab,
         point: &Position,
@@ -3224,6 +3274,7 @@ mod tests {
             frame_intercepted: false,
             edge: None,
             is_acme_title: false,
+            is_collapsed: false,
             is_floating: false,
             terminal_wants_mouse: false,
         });
@@ -3247,6 +3298,7 @@ mod tests {
             frame_intercepted: false,
             edge: None,
             is_acme_title: false,
+            is_collapsed: false,
             is_floating: false,
             terminal_wants_mouse: false,
         });
@@ -3274,6 +3326,7 @@ mod tests {
             frame_intercepted: false,
             edge: None,
             is_acme_title: false,
+            is_collapsed: false,
             is_floating: false,
             terminal_wants_mouse: false,
         });
@@ -3301,6 +3354,7 @@ mod tests {
             frame_intercepted: false,
             edge: None,
             is_acme_title: false,
+            is_collapsed: false,
             is_floating: false,
             terminal_wants_mouse: true,
         });
@@ -3462,6 +3516,7 @@ mod tests {
             frame_intercepted: false,
             edge: None,
             is_acme_title: false,
+            is_collapsed: false,
             is_floating: false,
             terminal_wants_mouse: false,
         });
@@ -3503,6 +3558,7 @@ mod tests {
             frame_intercepted: false,
             edge: None,
             is_acme_title: true,
+            is_collapsed: false,
             is_floating: false,
             terminal_wants_mouse: false,
         });
@@ -3530,6 +3586,7 @@ mod tests {
             frame_intercepted: false,
             edge: None,
             is_acme_title: true,
+            is_collapsed: false,
             is_floating: false,
             terminal_wants_mouse: false,
         });
@@ -3556,6 +3613,7 @@ mod tests {
             frame_intercepted: false,
             edge: None,
             is_acme_title: true,
+            is_collapsed: false,
             is_floating: false,
             terminal_wants_mouse: false,
         });
@@ -3578,6 +3636,7 @@ mod tests {
             frame_intercepted: false,
             edge: None,
             is_acme_title: false,
+            is_collapsed: false,
             is_floating: false,
             terminal_wants_mouse: true,
         });
@@ -3715,6 +3774,125 @@ mod tests {
                 position: release_position,
             }
         );
+    }
+
+    #[test]
+    fn collapsed_panes_ignore_every_wheel_direction_and_modifier() {
+        let position = Position::new(1, 4);
+        for pane_id in [PaneId::Terminal(1), PaneId::Plugin(1)] {
+            let mut context = collapsed_pane_context(pane_id);
+            context.passthrough_pane_id = Some(pane_id);
+            for modifiers in 0..16 {
+                for mut event in [
+                    MouseEvent::new_scroll_up_event(position),
+                    MouseEvent::new_scroll_down_event(position),
+                    MouseEvent { wheel_left: true, ..MouseEvent::new() },
+                    MouseEvent { wheel_right: true, ..MouseEvent::new() },
+                ] {
+                    event.shift = modifiers & 1 != 0;
+                    event.alt = modifiers & 2 != 0;
+                    event.ctrl = modifiers & 4 != 0;
+                    context.mouse_scroll_resize = modifiers & 8 != 0;
+                    assert_eq!(
+                        MouseHandler::determine_mouse_action(&event, &context).unwrap(),
+                        MouseAction::NoAction,
+                        "{event:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn collapsed_title_does_not_paste_or_forward_mouse_buttons() {
+        let context = collapsed_pane_context(PaneId::Terminal(1));
+        let position = Position::new(1, 4);
+        for event in [
+            MouseEvent::new_middle_press_event(position),
+            MouseEvent::new_middle_motion_event(position),
+            MouseEvent::new_middle_release_event(position),
+            MouseEvent::new_right_press_event(position),
+            MouseEvent::new_left_motion_event(position),
+            MouseEvent::new_left_release_event(position),
+        ] {
+            assert_eq!(
+                MouseHandler::determine_mouse_action(&event, &context).unwrap(),
+                MouseAction::NoAction,
+                "{event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn collapsed_acme_control_square_keeps_layout_actions() {
+        let pane_id = PaneId::Terminal(1);
+        let mut context = collapsed_pane_context(pane_id);
+        context.acme_title_pane_id = Some(pane_id);
+        context.acme_title_button_pane_id = Some(pane_id);
+        let position = Position::new(1, 1);
+        let mut ctrl_right = MouseEvent::new_right_press_event(position);
+        ctrl_right.ctrl = true;
+        for (event, expected) in [
+            (
+                MouseEvent::new_left_press_event(position),
+                MouseAction::StartAcmeHandleDrag { pane_id, position },
+            ),
+            (
+                MouseEvent::new_middle_press_event(position),
+                MouseAction::AcmeClosePane { pane_id },
+            ),
+            (
+                MouseEvent::new_left_press_with_ctrl_event(position),
+                MouseAction::NewAcmePane { pane_id },
+            ),
+            (ctrl_right, MouseAction::NewAcmeColumn { pane_id }),
+            (
+                MouseEvent::new_left_press_with_alt_event(position),
+                MouseAction::SwapAcmeColumn { pane_id, direction: Direction::Left },
+            ),
+            (
+                MouseEvent::new_right_press_with_alt_event(position),
+                MouseAction::SwapAcmeColumn { pane_id, direction: Direction::Right },
+            ),
+        ] {
+            assert_eq!(
+                MouseHandler::determine_mouse_action(&event, &context).unwrap(),
+                expected,
+                "{event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn collapsed_stack_entry_click_focuses_without_click_through() {
+        let pane_id = PaneId::Terminal(1);
+        let mut context = collapsed_pane_context(pane_id);
+        context.active_pane_id = Some(PaneId::Terminal(2));
+        context.mouse_click_through = true;
+        let position = Position::new(1, 4);
+        assert_eq!(
+            MouseHandler::determine_mouse_action(
+                &MouseEvent::new_left_press_event(position),
+                &context,
+            ).unwrap(),
+            MouseAction::FocusPane { pane_id, position }
+        );
+    }
+
+    fn collapsed_pane_context(pane_id: PaneId) -> MouseEventContext {
+        let mut context = mouse_event_context(true);
+        context.pane_id_at_position = Some(pane_id);
+        context.clicked_pane = Some(ClickedPaneDetails {
+            pane_id,
+            on_frame: true,
+            frame_intercepted: false,
+            edge: None,
+            is_acme_title: false,
+            is_collapsed: true,
+            is_floating: false,
+            terminal_wants_mouse: false,
+        });
+        context
     }
 
     #[test]
