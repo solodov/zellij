@@ -2059,7 +2059,7 @@ impl TiledPanes {
             && self.panes.iter().any(|(pane_id, pane)| {
                 acme_title_pane_ids.contains(pane_id)
                     && !self.panes_to_hide.contains(pane_id)
-                    && pane.command_running_since().is_some()
+                    && pane.busy_since().is_some()
             })
         {
             let _ = self

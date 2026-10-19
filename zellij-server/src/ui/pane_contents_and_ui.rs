@@ -398,7 +398,7 @@ impl<'a> PaneContentsAndUi<'a> {
         let title_status = PaneTitleStatus {
             display_wrap_enabled: self.pane.display_wrap_enabled(),
             spinner: if self.acme_title {
-                acme_long_running_command_spinner(self.pane.command_running_since())
+                acme_long_running_command_spinner(self.pane.busy_since())
             } else {
                 None
             },

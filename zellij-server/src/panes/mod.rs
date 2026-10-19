@@ -11,6 +11,7 @@ pub mod terminal_character;
 mod active_panes;
 pub mod floating_panes;
 mod plugin_pane;
+mod program_status;
 mod search;
 pub mod terminal_pane;
 mod tiled_panes;

@@ -343,6 +343,14 @@ pub trait Pane {
     fn set_geom(&mut self, position_and_size: PaneGeom);
     fn set_geom_override(&mut self, pane_geom: PaneGeom);
     fn handle_pty_bytes(&mut self, _bytes: VteBytes) {}
+    /// Observe live control state before display bytes can be buffered in scrollback.
+    fn preprocess_pty_bytes(&mut self, bytes: VteBytes) -> VteBytes {
+        bytes
+    }
+    /// Render already observed bytes without replaying activity transitions or resetting clocks.
+    fn handle_preprocessed_pty_bytes(&mut self, bytes: VteBytes) {
+        self.handle_pty_bytes(bytes);
+    }
     fn handle_plugin_bytes(&mut self, _client_id: ClientId, _bytes: VteBytes) {}
     fn show_cursor(&mut self, _client_id: ClientId, _cursor_position: Option<(usize, usize)>) {}
     /// Returns the cursor position and whether it is visible.
@@ -427,7 +435,8 @@ pub trait Pane {
     fn clear_scroll(&mut self);
     fn is_scrolled(&self) -> bool;
     fn active_at(&self) -> Instant;
-    fn command_running_since(&self) -> Option<Instant> {
+    /// Effective application-or-shell activity shared by rendering and animation scheduling.
+    fn busy_since(&self) -> Option<Instant> {
         None
     }
     fn set_active_at(&mut self, instant: Instant);
@@ -4551,6 +4560,7 @@ impl Tab {
             return Ok(());
         }
         let err_context = || format!("failed to handle pty bytes from fd {pid}");
+        let mut bytes = bytes;
         if let Some(terminal_output) = self
             .tiled_panes
             .get_pane_mut(PaneId::Terminal(pid))
@@ -4562,8 +4572,12 @@ impl Tab {
                     .map(|s_p| &mut s_p.1)
             })
         {
-            // If the pane is scrolled buffer the vte events
+            bytes = terminal_output.preprocess_pty_bytes(bytes);
+            // Buffer display output, not live application and shell activity.
             if terminal_output.is_scrolled() {
+                if bytes.is_empty() {
+                    return Ok(());
+                }
                 self.pending_vte_events.entry(pid).or_default().push(bytes);
                 if let Some(evs) = self.pending_vte_events.get(&pid) {
                     // Reset scroll - and process all pending events for this pane
@@ -4674,7 +4688,7 @@ impl Tab {
                 )
                 .with_context(err_context)?;
             }
-            terminal_output.handle_pty_bytes(bytes);
+            terminal_output.handle_preprocessed_pty_bytes(bytes);
             let messages_to_pty = terminal_output.drain_messages_to_pty();
             let forwarded_queries = terminal_output.drain_forwarded_queries();
             // If at least one forward was produced, the pane stopped

@@ -5022,6 +5022,11 @@ impl Perform for Grid {
                 self.handle_osc133_marker(params);
             },
 
+            b"7501" if params.len() == 2 && params[1] == b"?" => {
+                self.pending_messages_to_pty
+                    .push(b"\x1b]7501;?\x1b\\".to_vec());
+            },
+
             // Set cursor style.
             b"50" => {
                 if params.len() >= 2

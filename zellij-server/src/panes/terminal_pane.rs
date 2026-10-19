@@ -2,6 +2,7 @@ use crate::output::{CharacterChunk, KittyImageChunk, SixelImageChunk};
 use crate::panes::kitty_graphics::{
     InterceptorResult, KittyApcInterceptor, KittyHostSupport, KittyImageStore,
 };
+use crate::panes::program_status::ProgramStatus;
 use crate::panes::sixel::SixelImageStore;
 use crate::panes::LinkHandler;
 use crate::panes::{
@@ -181,6 +182,7 @@ pub struct TerminalPane {
     /// has been written.
     pending_pty_input: VecDeque<u8>,
     kitty_interceptor: KittyApcInterceptor,
+    program_status: ProgramStatus,
 }
 
 impl Pane for TerminalPane {
@@ -234,6 +236,14 @@ impl Pane for TerminalPane {
         self.reflow_lines();
     }
     fn handle_pty_bytes(&mut self, bytes: VteBytes) {
+        let bytes = self.preprocess_pty_bytes(bytes);
+        self.handle_preprocessed_pty_bytes(bytes);
+    }
+    fn preprocess_pty_bytes(&mut self, bytes: VteBytes) -> VteBytes {
+        self.set_should_render(true);
+        self.program_status.preprocess(&bytes, Instant::now())
+    }
+    fn handle_preprocessed_pty_bytes(&mut self, bytes: VteBytes) {
         self.set_should_render(true);
         if self.forward_paused {
             // A host-forward initiated by this pane is outstanding.
@@ -745,6 +755,7 @@ impl Pane for TerminalPane {
     fn reset_terminal(&mut self) {
         self.vte_parser = vte::Parser::new();
         self.kitty_interceptor.reset();
+        self.program_status = ProgramStatus::default();
         self.pending_pty_input.clear();
         self.forward_paused = false;
         self.search_term.clear();
@@ -800,8 +811,8 @@ impl Pane for TerminalPane {
         self.active_at
     }
 
-    fn command_running_since(&self) -> Option<Instant> {
-        self.grid.osc133_command_running_since()
+    fn busy_since(&self) -> Option<Instant> {
+        self.program_status.busy_since()
     }
 
     fn set_active_at(&mut self, time: Instant) {
@@ -1154,6 +1165,7 @@ impl Pane for TerminalPane {
         self.grid.is_alternate_mode_active()
     }
     fn hold(&mut self, exit_status: Option<i32>, is_first_run: bool, run_command: RunCommand) {
+        self.program_status.process_exited();
         self.invoked_with = Some(Run::Command(run_command.clone()));
         self.is_held = Some((exit_status, is_first_run, run_command));
         if let Some(notification_end) = self.notification_end.as_mut() {
@@ -1534,6 +1546,7 @@ impl TerminalPane {
             guest_modal_shortcuts: GuestModalShortcuts::default(),
             pending_pty_input: VecDeque::new(),
             kitty_interceptor: KittyApcInterceptor::new(),
+            program_status: ProgramStatus::default(),
         }
     }
     /// Loads saved title/output, retaining it through the startup banner only for held panes.
