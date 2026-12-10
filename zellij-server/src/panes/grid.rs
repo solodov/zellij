@@ -24,7 +24,7 @@ use std::{
     collections::{BTreeSet, VecDeque},
     fmt::{self, Debug, Formatter},
     str,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use vte;
@@ -867,7 +867,7 @@ pub struct Grid {
     sixel_host_support: bool,
     pub changed_colors: Option<[Option<AnsiCode>; 256]>,
     pub should_render: bool,
-    pub lock_renders: bool,
+    synchronized_output_deadline: Option<Instant>,
     pub cursor_key_mode: bool, // DECCKM - when set, cursor keys should send ANSI direction codes (eg. "OD") instead of the arrow keys (eg. "[D")
     pub bracketed_paste_mode: bool, // when set, paste instructions to the terminal should be escaped with a special sequence
     pub erasure_mode: bool,         // ERM
@@ -1298,7 +1298,7 @@ impl Grid {
             arrow_fonts,
             styled_underlines,
             osc8_hyperlinks,
-            lock_renders: false,
+            synchronized_output_deadline: None,
             supports_kitty_keyboard_protocol: false,
             explicitly_disable_kitty_keyboard_protocol,
             click: Click::default(),
@@ -2142,9 +2142,10 @@ impl Grid {
             Vec<KittyImageChunk>,
         )>,
     > {
-        if self.lock_renders {
+        if self.is_mid_frame() {
             return Ok(None);
         }
+        self.synchronized_output_deadline = None;
         let raw_vte_output = String::new();
 
         if !self.display_wrap_enabled && self.alternate_screen_state.is_none() {
@@ -2283,8 +2284,14 @@ impl Grid {
             Some((self.cursor.x, self.cursor.y, !self.cursor_is_hidden))
         }
     }
+    /// Whether the application is still within its synchronized-output window.
     pub fn is_mid_frame(&self) -> bool {
-        self.lock_renders
+        self.synchronized_output_deadline
+            .is_some_and(|deadline| Instant::now() < deadline)
+    }
+    /// The deadline last set by the application, if it has not ended the frame.
+    pub(super) fn synchronized_output_deadline(&self) -> Option<Instant> {
+        self.synchronized_output_deadline
     }
     /// Clears all buffers with text for a current screen
     pub fn clear_screen(&mut self) {
@@ -2959,7 +2966,7 @@ impl Grid {
             }
         }
         self.reset_terminal_state();
-        self.lock_renders = false;
+        self.unlock_renders();
         self.bracketed_paste_mode = false;
         self.insert_mode = false;
         self.color_palette_notification_enabled = false;
@@ -4602,11 +4609,13 @@ impl Grid {
             self.pending_messages_to_pty.push(reply.into_bytes());
         }
     }
-    pub fn lock_renders(&mut self) {
-        self.lock_renders = true;
+    /// Delay painting while an application writes a frame, but not indefinitely.
+    fn lock_renders(&mut self) {
+        const SYNCHRONIZED_OUTPUT_TIMEOUT: Duration = Duration::from_millis(150);
+        self.synchronized_output_deadline = Some(Instant::now() + SYNCHRONIZED_OUTPUT_TIMEOUT);
     }
-    pub fn unlock_renders(&mut self) {
-        self.lock_renders = false;
+    fn unlock_renders(&mut self) {
+        self.synchronized_output_deadline = None;
     }
     pub fn update_theme(&mut self, theme: Styling) {
         self.style.colors = theme.clone();

@@ -361,6 +361,10 @@ pub trait Pane {
     fn is_mid_frame(&self) -> bool {
         false
     }
+    /// When a pane holding a synchronized update should be repainted.
+    fn synchronized_output_deadline(&self) -> Option<Instant> {
+        None
+    }
     fn adjust_input_to_terminal(
         &mut self,
         _key_with_modifier: &Option<KeyWithModifier>,
@@ -4688,7 +4692,21 @@ impl Tab {
                 )
                 .with_context(err_context)?;
             }
+            let previous_deadline = terminal_output.synchronized_output_deadline();
             terminal_output.handle_preprocessed_pty_bytes(bytes);
+            if let Some(deadline) = terminal_output
+                .synchronized_output_deadline()
+                .filter(|deadline| Some(*deadline) != previous_deadline)
+            {
+                // The app may stop writing without ending the frame. A wakeup from an older
+                // frame is harmless: rendering always checks the pane's current deadline.
+                if let Some(sender) = self.senders.to_screen.clone() {
+                    crate::global_async_runtime::get_tokio_runtime().spawn(async move {
+                        tokio::time::sleep_until(deadline.into()).await;
+                        let _ = sender.send(ScreenInstruction::Render);
+                    });
+                }
+            }
             let messages_to_pty = terminal_output.drain_messages_to_pty();
             let forwarded_queries = terminal_output.drain_forwarded_queries();
             // If at least one forward was produced, the pane stopped

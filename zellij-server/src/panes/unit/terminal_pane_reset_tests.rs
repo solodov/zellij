@@ -16,11 +16,11 @@ fn reset_terminal_recovers_modes_and_clears_both_screens() {
         b"\x1b[?1049h\x1b[?1h\x1b[?1002;1006h\x1b[?1004h\x1b[?2004h\x1b[?2031h\x1b[?25l\x1b[4h\x1b[?7l\x1b[?2026hbroken".to_vec(),
     );
     assert!(pane.grid.is_alternate_mode_active());
-    assert!(pane.grid.lock_renders);
+    assert!(pane.synchronized_output_deadline().is_some());
     assert!(pane.grid.bracketed_paste_mode);
     pane.reset_terminal();
     assert!(!pane.grid.is_alternate_mode_active());
-    assert!(!pane.grid.lock_renders);
+    assert!(pane.synchronized_output_deadline().is_none());
     assert!(!pane.grid.cursor_key_mode);
     assert!(!pane.grid.bracketed_paste_mode);
     assert!(!pane.grid.focus_event_tracking);

@@ -335,6 +335,9 @@ impl Pane for TerminalPane {
     fn is_mid_frame(&self) -> bool {
         self.grid.is_mid_frame()
     }
+    fn synchronized_output_deadline(&self) -> Option<Instant> {
+        self.grid.synchronized_output_deadline()
+    }
     fn adjust_input_to_terminal(
         &mut self,
         key_with_modifier: &Option<KeyWithModifier>,
@@ -530,13 +533,10 @@ impl Pane for TerminalPane {
             if rows < 1 || columns < 1 {
                 return Ok(None);
             }
-            match self.grid.render(content_x, content_y, &self.style) {
-                Ok(rendered_assets) => {
-                    self.set_should_render(false);
-                    return Ok(rendered_assets);
-                },
-                e => return e,
-            }
+            let rendered_assets = self.grid.render(content_x, content_y, &self.style)?;
+            // A synchronized frame that could not paint still needs its next render.
+            self.set_should_render(rendered_assets.is_none());
+            Ok(rendered_assets)
         } else {
             Ok(None)
         }

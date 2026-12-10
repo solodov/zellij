@@ -15,6 +15,7 @@ use crate::{
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use zellij_utils::channels::Receiver;
 use zellij_utils::data::Direction;
@@ -1512,6 +1513,41 @@ fn clear_screen() {
         "",
         "screen was cleared properly"
     );
+}
+
+#[test]
+fn unfinished_synchronized_output_repaints_without_more_pty_bytes() {
+    let mut tab = create_new_tab(Size { cols: 80, rows: 20 }, ModeInfo::default());
+    let (sender, receiver) = channels::unbounded();
+    tab.senders.to_screen = Some(SenderWithContext::new(sender));
+
+    tab.handle_pty_bytes(1, b"\x1b[?2026hbuffered output".to_vec())
+        .unwrap();
+    let mut output = Output::default();
+    tab.render(&mut output, None).unwrap();
+    assert!(!output
+        .serialize()
+        .unwrap()
+        .values()
+        .any(|frame| frame.contains("buffered output")));
+
+    let (instruction, _) = receiver.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(matches!(instruction, ScreenInstruction::Render));
+    let mut output = Output::default();
+    tab.render(&mut output, None).unwrap();
+    assert!(output.serialize().unwrap()[&1].contains("buffered output"));
+}
+
+#[test]
+fn finished_synchronized_output_needs_no_timeout() {
+    let mut tab = create_new_tab(Size { cols: 80, rows: 20 }, ModeInfo::default());
+    tab.handle_pty_bytes(1, b"\x1b[?2026hcomplete frame\x1b[?2026l".to_vec())
+        .unwrap();
+    let pane = tab.get_pane_with_id(PaneId::Terminal(1)).unwrap();
+    assert!(pane.synchronized_output_deadline().is_none());
+    let mut output = Output::default();
+    tab.render(&mut output, None).unwrap();
+    assert!(output.serialize().unwrap()[&1].contains("complete frame"));
 }
 
 #[test]
