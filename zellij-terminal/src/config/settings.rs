@@ -208,24 +208,24 @@ mod tests {
     }
 
     #[test]
-    fn a_theme_that_is_not_configured_falls_back_to_the_bundled_default() {
+    fn an_unconfigured_theme_uses_acme_regardless_of_host_mode() {
         let (_dir, path) = written("terminal {\n font_size 18\n}\n");
         let settings = load(Some(&path)).unwrap();
-        assert_eq!(
-            settings.theme(Some(HostTerminalThemeMode::Dark)),
-            settings.theme,
-            "the dark default is the theme a session without options resolves"
-        );
-        assert_eq!(
-            settings
-                .theme(Some(HostTerminalThemeMode::Light))
-                .expect("no light theme resolved")
-                .palette
-                .text_unselected
-                .background,
-            PaletteColor::Rgb((246, 244, 251)),
-            "a light host palette resolves the bundled light default"
-        );
+        let acme = get_default_themes()
+            .get_theme("acme")
+            .copied()
+            .expect("Acme theme is bundled");
+        for mode in [
+            None,
+            Some(HostTerminalThemeMode::Dark),
+            Some(HostTerminalThemeMode::Light),
+        ] {
+            assert_eq!(
+                settings.theme(mode),
+                Some(acme),
+                "unexpected theme for {mode:?}"
+            );
+        }
     }
 
     #[test]
