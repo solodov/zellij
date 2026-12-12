@@ -25,7 +25,7 @@ pub(crate) struct ProgramStatus {
 }
 
 impl ProgramStatus {
-    /// Consume reports once, leaving display bytes and detection queries in their original order.
+    /// Observe activity at ingress and pass valid reports through for the grid's attention handling.
     pub fn preprocess(&mut self, bytes: &[u8], now: Instant) -> Vec<u8> {
         let mut output = Vec::with_capacity(bytes.len());
         for &byte in bytes {
@@ -144,6 +144,7 @@ impl ProgramStatus {
                 output.extend_from_slice(&sequence);
             } else if let Some((id, record)) = parse_report(report) {
                 self.apply(id, record, now);
+                output.extend_from_slice(&sequence);
             }
         } else {
             if let Some(marker) = body.strip_prefix(b"133;").and_then(|b| b.split(|b| *b == b';').next()) {

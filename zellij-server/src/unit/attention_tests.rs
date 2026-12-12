@@ -10,14 +10,14 @@ fn explicit_notifications_request_attention_without_visual_or_host_bells() {
         "\x1b]99;;Build finished\x1b\\",
         "\x1b]777;notify;Build;Finished\x1b\\",
     ] {
-        let (mut screen, server_receiver) = attention_screen();
+        let (mut screen, _) = attention_screen();
         send_attention_output(&mut screen, 0, 2, signal);
         let tab = &screen.tabs[&0];
         assert!(tab.get_pane_with_id(PaneId::Terminal(2)).unwrap().has_attention());
         assert!(tab.has_pending_attention());
         assert!(tab.panes_with_pending_bell.is_empty());
         assert!(!tab.tab_has_pending_bell);
-        let output = collect_forwarded_notifications(&server_receiver);
+        let output = collect_forwarded_notifications(&mut screen);
         assert!(!output.contains('\x07'));
         assert!(!output.contains("\x1b]9;"));
         assert!(!output.contains("\x1b]99;"));

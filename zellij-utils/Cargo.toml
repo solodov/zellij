@@ -5,7 +5,7 @@ authors = ["Kunal Mohan <kunalmohan99@gmail.com>"]
 edition.workspace = true
 description = "A utility library for Zellij client and server"
 license.workspace = true
-include = ["src/**/*", "assets/"]
+include = ["src/**/*", "assets/", "build.rs", "codegen/"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -15,17 +15,19 @@ backtrace = { version = "0.3.55", default-features = false, features = ["std"] }
 bitflags = { version = "2.5.0", default-features = false }
 clap = { workspace = true }
 clap_complete = { version = "4.6", default-features = false }
+clap_mangen = { version = "0.3", default-features = false }
 colored = { version = "3.1", default-features = false }
 colorsys = { version = "0.6.5", default-features = false, features = ["std"] }
 crossbeam = { version = "0.8.1", default-features = false, features = ["alloc", "std"] }
 directories = { version = "6.0", default-features = false }
 include_dir = { version = "0.7.3", default-features = false }
-kdl = { version = "4.5.0", default-features = false, features = ["span"] }
+kdl = { workspace = true }
 lazy_static = { workspace = true }
 log = { workspace = true }
 miette = { workspace = true }
 percent-encoding = { version = "2.1.0", default-features = false, features = ["std"] }
 prost = { workspace = true }
+regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 shellexpand = { version = "3.0.0", default-features = false, features = ["base-0", "tilde"] }
@@ -34,6 +36,7 @@ strum = { workspace = true }
 strum_macros = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
+unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
@@ -53,8 +56,15 @@ curl-sys = { version = "0.4", default-features = false, features = ["force-syste
 humantime = { workspace = true }
 suggest = { workspace = true }
 names = { workspace = true }
-rusqlite = { version = "0.30", default-features = false, features = ["bundled"], optional = true }
+rusqlite = { version = "0.40", default-features = false, features = ["bundled"] }
 notify = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
+rustls-pki-types = "1"
+rustls-native-certs = "0.8"
+rustls-pemfile = "2"
+tokio-rustls = "0.26"
+tokio-tungstenite = "0.28"
+futures-util = "0.3"
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["user"] }
@@ -63,8 +73,14 @@ nix = { workspace = true, features = ["user"] }
 crossterm = { workspace = true, features = ["events"] }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
 ] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Storage_EnhancedStorage", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem"] }
 winapi = { version = "0.3.9", default-features = false }
 dunce = "1.0"
 
@@ -72,7 +88,11 @@ dunce = "1.0"
 insta = "1.48"
 expect-test = "1.4.1"
 
+[build-dependencies]
+prost-build = { version = "0.14", default-features = false, optional = true }
+
 [features]
+regenerate_protobuf = ["dep:prost-build"]
 # If this feature is NOT set (default):
 #   - builtin plugins (status-bar, tab-bar, ...) are loaded directly from the application binary
 # If this feature is set:
@@ -80,5 +100,5 @@ expect-test = "1.4.1"
 disable_automatic_asset_installation = []
 unstable = []
 plugins_from_target = []
-web_server_capability = ["dep:rusqlite"]
+web_server_capability = []
 vendored_curl = ["isahc/static-curl", "dep:openssl-sys", "dep:curl-sys"]

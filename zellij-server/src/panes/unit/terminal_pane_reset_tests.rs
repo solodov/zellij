@@ -16,11 +16,11 @@ fn reset_terminal_recovers_modes_and_clears_both_screens() {
         b"\x1b[?1049h\x1b[?1h\x1b[?1002;1006h\x1b[?1004h\x1b[?2004h\x1b[?2031h\x1b[?25l\x1b[4h\x1b[?7l\x1b[?2026hbroken".to_vec(),
     );
     assert!(pane.grid.is_alternate_mode_active());
-    assert!(pane.synchronized_output_deadline().is_some());
+    assert!(pane.grid.synchronized_render_deadline().is_some());
     assert!(pane.grid.bracketed_paste_mode);
     pane.reset_terminal();
     assert!(!pane.grid.is_alternate_mode_active());
-    assert!(pane.synchronized_output_deadline().is_none());
+    assert!(pane.grid.synchronized_render_deadline().is_none());
     assert!(!pane.grid.cursor_key_mode);
     assert!(!pane.grid.bracketed_paste_mode);
     assert!(!pane.grid.focus_event_tracking);
@@ -71,6 +71,20 @@ fn reset_terminal_discards_paused_output_without_changing_pane_identity() {
     assert!(!pane.is_held());
     pane.handle_pty_bytes(b"recovered".to_vec());
     assert_eq!(pane.grid.dump_screen(true), "recovered");
+}
+
+#[test]
+fn program_status_reaches_both_the_acme_spinner_and_upstream_attention() {
+    use crate::attention::{program_status::ProgramStatusMessage, signals::PaneSignal};
+
+    let mut pane = new_pane();
+    pane.handle_pty_bytes(b"\x1b]7501;state=working\x07".to_vec());
+
+    assert!(pane.busy_since().is_some());
+    assert!(pane.drain_pane_signals().iter().any(|signal| matches!(
+        signal,
+        PaneSignal::ProgramStatus(ProgramStatusMessage::Set(_))
+    )));
 }
 
 fn new_pane() -> TerminalPane {

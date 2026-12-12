@@ -2,7 +2,7 @@
 use crate::{
     data::{ClientId, ConnectToSession, HostTerminalThemeMode, KeyWithModifier, PaneId, Style},
     errors::{prelude::*, ErrorContext},
-    input::{actions::Action, cli_assets::CliAssets},
+    input::{actions::Action, cli_assets::CliAssets, terminal::TerminalSettings},
     pane_size::{Size, SizeInPixels},
 };
 use interprocess::local_socket::Stream as LocalSocketStream;
@@ -12,6 +12,7 @@ use std::{
     fmt::{Display, Error, Formatter},
     io::{self, Read, Write},
     marker::PhantomData,
+    time::Duration,
 };
 
 // Protobuf imports
@@ -20,6 +21,7 @@ use crate::client_server_contract::client_server_contract::{
 };
 use prost::Message;
 
+mod attention_conversion;
 mod enum_conversions;
 mod protobuf_conversion;
 
@@ -31,12 +33,17 @@ type SessionId = u64;
 /// A bidirectional byte stream that supports cloning for simultaneous read/write.
 pub trait IpcStream: Read + Write + Send + 'static {
     fn try_clone_stream(&self) -> io::Result<Box<dyn IpcStream>>;
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
 }
 
 impl IpcStream for LocalSocketStream {
     fn try_clone_stream(&self) -> io::Result<Box<dyn IpcStream>> {
         use interprocess::TryClone;
         Ok(Box::new(self.try_clone()?))
+    }
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        use interprocess::local_socket::traits::Stream;
+        self.set_recv_timeout(timeout)
     }
 }
 
@@ -132,14 +139,14 @@ pub struct MobileSessionPayload {
     pub creation_secs_ago: u64,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 pub struct MobileRenderPrefsPayload {
     pub single_pane: bool,
     pub fit: bool,
     pub active_pane_is_fullscreen: bool,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 pub struct MobileStatePayload {
     pub session_name: String,
     pub now_secs: u64,
@@ -203,12 +210,6 @@ pub enum ClientToServerMsg {
     ClientExited,
     KillSession,
     ConnStatus,
-    WebServerStarted {
-        base_url: String,
-    },
-    FailedToStartWebServer {
-        error: String,
-    },
     SubscribeToPaneRenders {
         pane_ids: Vec<PaneId>,
         scrollback: Option<usize>,
@@ -232,17 +233,59 @@ pub enum ClientToServerMsg {
     },
     KittyGraphicsSupport {
         supported: bool,
+        local_media: bool,
+    },
+    KittyZlibSupport {
+        supported: bool,
     },
     SixelSupport {
         supported: bool,
     },
     RequestSessionList,
+    RequestSessionPreview {
+        tab_index: Option<u32>,
+        pane_id: Option<(u32, bool)>,
+        anchor: Option<crate::data::PreviewAnchor>,
+    },
+    RequestSessionAttention {
+        include_command_text: bool,
+    },
+    SetWebSharing {
+        share: bool,
+    },
+    PeerAttentionChanged {
+        session_name: String,
+        attention: Option<crate::attention::SessionAttention>,
+    },
     SetMobileRenderPreferences {
         single_pane: bool,
         fit: bool,
     },
     HostTerminalFocusChanged {
         focused: bool,
+    },
+    StructuredRenderSupport {
+        supported: bool,
+        row_shifts: bool,
+    },
+    ClipboardPasteSupport {
+        supported: bool,
+        shortcut: Option<String>,
+    },
+    RenderFrameAck {
+        seq: u64,
+    },
+    FontFamilies {
+        families: Vec<String>,
+    },
+    PaneMirror {
+        payload: Vec<u8>,
+    },
+    AdoptSessionHistory {
+        history: crate::session_history::SessionHistory,
+    },
+    SubscribeToEvents {
+        filter: crate::session_events::CliEventFilter,
     },
 }
 
@@ -251,6 +294,9 @@ pub enum ClientToServerMsg {
 pub enum ServerToClientMsg {
     Render {
         content: String,
+    },
+    RenderFrame {
+        frame: Vec<u8>,
     },
     UnblockInputThread,
     Exit {
@@ -268,6 +314,7 @@ pub enum ServerToClientMsg {
     },
     UnblockCliPipeInput {
         pipe_name: String,
+        exit_code: Option<i32>,
     },
     CliPipeOutput {
         pipe_name: String,
@@ -277,11 +324,19 @@ pub enum ServerToClientMsg {
     SetSoftKeyboard {
         on: bool,
     },
-    StartWebServer,
+    PasteFromClipboard {
+        pane_id: Option<PaneId>,
+    },
     RenamedSession {
         name: String,
     },
     ConfigFileUpdated,
+    TerminalSettingsChanged {
+        settings: Box<TerminalSettings>,
+    },
+    HostTerminalThemeChanged {
+        mode: HostTerminalThemeMode,
+    },
     PaneRenderUpdate {
         pane_id: PaneId,
         viewport: Vec<String>,
@@ -301,6 +356,21 @@ pub enum ServerToClientMsg {
     },
     MobileState {
         payload: MobileStatePayload,
+    },
+    HostProgramStatus {
+        status: Option<crate::attention::HostProgramStatus>,
+    },
+    SessionAttention {
+        attention: crate::attention::SessionAttention,
+    },
+    SessionPreview {
+        preview: Option<crate::data::SessionPreview>,
+    },
+    PaneMirror {
+        payload: Vec<u8>,
+    },
+    SessionEvent {
+        json: String,
     },
 }
 
@@ -490,6 +560,10 @@ where
         let socket = self.receiver.get_ref().try_clone_stream().unwrap();
         IpcSenderWithContext::from_boxed(socket)
     }
+
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.receiver.get_ref().set_read_timeout(timeout)
+    }
 }
 
 // Protobuf wire format utilities
@@ -600,18 +674,14 @@ pub async fn async_send_kill_and_await(path: &std::path::Path) -> io::Result<()>
 pub async fn async_send_kill_and_await(path: &std::path::Path) -> io::Result<()> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        use crate::consts::{ipc_connect, ipc_connect_reply};
-        let stream = ipc_connect(&path)?;
-        let reply = ipc_connect_reply(&path);
+        let (stream, reply_stream) = crate::pipe_pairs::connect_pair(&path)?;
         let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(stream);
         sender
             .send_client_msg(ClientToServerMsg::KillSession)
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
-        if let Ok(reply_stream) = reply {
-            let mut receiver: IpcReceiverWithContext<ServerToClientMsg> =
-                IpcReceiverWithContext::new(reply_stream);
-            let _ = receiver.recv_server_msg();
-        }
+        let mut receiver: IpcReceiverWithContext<ServerToClientMsg> =
+            IpcReceiverWithContext::new(reply_stream);
+        let _ = receiver.recv_server_msg();
         Ok::<(), io::Error>(())
     })
     .await

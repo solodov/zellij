@@ -151,7 +151,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_util::sync::CancellationToken;
 
 pub fn render_to_client(
-    mut stdout_channel_rx: UnboundedReceiver<String>,
+    mut stdout_channel_rx: UnboundedReceiver<Message>,
+    mut frame_channel_rx: UnboundedReceiver<Message>,
     mut client_channel_tx: SplitSink<WebSocket, Message>,
     cancellation_token: CancellationToken,
     should_not_reconnect: Arc<AtomicBool>,
@@ -182,9 +183,9 @@ pub fn render_to_client(
                 }
                 result = stdout_channel_rx.recv() => {
                     match result {
-                        Some(rendered_bytes) => {
+                        Some(message) => {
                             if client_channel_tx
-                                .send(Message::Text(rendered_bytes.into()))
+                                .send(message)
                                 .await
                                 .is_err()
                             {
@@ -192,6 +193,11 @@ pub fn render_to_client(
                             }
                         }
                         None => break,
+                    }
+                }
+                Some(frame) = frame_channel_rx.recv() => {
+                    if client_channel_tx.send(frame).await.is_err() {
+                        break;
                     }
                 }
             }
@@ -340,7 +346,9 @@ mod tests {
             _resize_receiver: Option<std::sync::mpsc::Receiver<()>>,
         ) {
         }
-        fn connect_to_server(&self, _path: &Path) {}
+        fn connect_to_server(&self, _path: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
         fn load_palette(&self) -> Palette {
             Palette::default()
         }

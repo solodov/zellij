@@ -6,6 +6,8 @@ mod host_query_seed;
 mod http_handlers;
 mod ipc_listener;
 mod message_handlers;
+mod mirror_bridge;
+mod relay;
 mod server_listener;
 mod session_management;
 mod types;
@@ -44,8 +46,8 @@ use zellij_utils::input::{config::Config, options::Options};
 
 use authentication::auth_middleware;
 use http_handlers::{
-    create_new_client, get_static_asset, list_sessions_handler, login_handler, serve_html,
-    version_handler,
+    attention_action_handler, attention_handler, create_new_client, get_static_asset,
+    list_sessions_handler, login_handler, serve_html, version_handler,
 };
 use ipc_listener::listen_to_web_server_instructions;
 
@@ -57,6 +59,11 @@ use utils::should_use_https;
 use uuid::Uuid;
 use websocket_handlers::{ws_handler_control, ws_handler_terminal};
 
+pub(crate) static SERVER_FINGERPRINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+pub(crate) static CONFIG_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+pub(crate) static SERVER_IS_HTTPS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[allow(dead_code)] // used in #[cfg(not(unix))] code path
 const DEFAULT_SERVER_STARTUP_TIMEOUT_SECS: u64 = 10;
 
@@ -64,6 +71,7 @@ pub fn start_web_client(
     config: Config,
     config_options: Options,
     config_file_path: Option<PathBuf>,
+    config_dir: Option<PathBuf>,
     run_daemonized: bool,
     custom_ip: Option<IpAddr>,
     custom_port: Option<u16>,
@@ -71,6 +79,9 @@ pub fn start_web_client(
     custom_server_key: Option<PathBuf>,
     startup_timeout: Option<u64>,
 ) {
+    if let Some(config_dir) = config_dir.clone() {
+        let _ = CONFIG_DIR.set(config_dir);
+    }
     std::panic::set_hook({
         Box::new(move |info| {
             let thread = thread::current();
@@ -101,14 +112,33 @@ pub fn start_web_client(
     let web_server_key = custom_server_key.or_else(|| config.options.web_server_key.clone());
     let has_https_certificate = web_server_cert.is_some() && web_server_key.is_some();
 
-    if let Err(e) = should_use_https(
+    match should_use_https(
         web_server_ip,
         has_https_certificate,
         config.options.enforce_https_for_localhost.unwrap_or(false),
+        config
+            .options
+            .dangerously_allow_web_serving_without_a_certificate
+            .unwrap_or(false),
     ) {
-        eprintln!("{}", e);
-        std::process::exit(2);
+        Ok(false) if !web_server_ip.is_loopback() => {
+            eprintln!(
+                "WARNING: serving the web client on {} over plain HTTP without an SSL certificate (dangerously_allow_web_serving_without_a_certificate is enabled). Traffic, including login tokens, is not encrypted.",
+                web_server_ip
+            );
+        },
+        Ok(_) => {},
+        Err(e) => {
+            eprintln!("{}", e);
+            std::process::exit(2);
+        },
     };
+    if let Some(cert) = web_server_cert.as_ref() {
+        if let Ok(fingerprint) = zellij_utils::remote_http::fingerprint_of_pem_file(cert) {
+            println!("Certificate fingerprint: {}", fingerprint);
+            let _ = SERVER_FINGERPRINT.set(fingerprint);
+        }
+    }
     let (runtime, listener, tls_config) = if run_daemonized {
         daemonize_web_server(
             web_server_ip,
@@ -116,6 +146,7 @@ pub fn start_web_client(
             web_server_cert,
             web_server_key,
             config_file_path.clone(),
+            config_dir,
             startup_timeout,
         )
     } else {
@@ -163,6 +194,7 @@ pub fn start_web_client(
         }
     };
 
+    let config_file_path = config_file_path.or_else(|| Config::default_config_file_path());
     runtime.block_on(serve_web_client(
         config,
         config_options,
@@ -187,11 +219,6 @@ pub async fn serve_web_client(
     web_server_ip: IpAddr,
     web_server_port: u16,
 ) {
-    let Some(config_file_path) = config_file_path.or_else(|| Config::default_config_file_path())
-    else {
-        log::error!("Failed to find default config file path");
-        return;
-    };
     let connection_table = Arc::new(Mutex::new(ConnectionTable::default()));
     let server_handle = Handle::new();
     let session_manager = session_manager.unwrap_or_else(|| Arc::new(RealSessionManager));
@@ -209,6 +236,7 @@ pub async fn serve_web_client(
         .collect();
 
     let is_https = rustls_config.is_some();
+    SERVER_IS_HTTPS.store(is_https, std::sync::atomic::Ordering::Relaxed);
     let state = AppState {
         connection_table: connection_table.clone(),
         config: Arc::new(Mutex::new(config)),
@@ -222,12 +250,14 @@ pub async fn serve_web_client(
 
     tokio::spawn({
         let server_handle = server_handle.clone();
+        let connection_table = connection_table.clone();
         async move {
             listen_to_web_server_instructions(
                 server_handle,
                 &format!("{}", id),
                 web_server_ip,
                 web_server_port,
+                connection_table,
             )
             .await;
         }
@@ -238,8 +268,11 @@ pub async fn serve_web_client(
         .route("/ws/control", any(ws_handler_control))
         .route("/ws/terminal", any(ws_handler_terminal))
         .route("/ws/terminal/{session}", any(ws_handler_terminal))
+        .route("/ws/mirror/{session}", any(mirror_bridge::ws_handler_mirror))
         .route("/session", post(create_new_client))
         .route("/session-list", get(list_sessions_handler))
+        .route("/attention", get(attention_handler))
+        .route("/attention/action", post(attention_action_handler))
         .route_layer(middleware::from_fn(auth_middleware))
         .route("/", get(serve_html))
         .route("/{session}", get(serve_html))
@@ -284,7 +317,7 @@ pub async fn serve_web_client(
             };
             let _ = server
                 .handle(server_handle)
-                .serve(app.into_make_service())
+                .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
                 .await;
         },
         None => {
@@ -297,7 +330,7 @@ pub async fn serve_web_client(
             };
             let _ = server
                 .handle(server_handle)
-                .serve(app.into_make_service())
+                .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
                 .await;
         },
     }
@@ -310,6 +343,7 @@ fn daemonize_web_server(
     web_server_cert: Option<PathBuf>,
     web_server_key: Option<PathBuf>,
     _config_file_path: Option<PathBuf>,
+    _config_dir: Option<PathBuf>,
     _startup_timeout: Option<u64>,
 ) -> (Runtime, std::net::TcpListener, Option<RustlsConfig>) {
     let (mut exit_message_tx, exit_message_rx) = pipe().unwrap();
@@ -414,6 +448,7 @@ fn daemonize_web_server(
     web_server_cert: Option<PathBuf>,
     web_server_key: Option<PathBuf>,
     config_file_path: Option<PathBuf>,
+    config_dir: Option<PathBuf>,
     startup_timeout: Option<u64>,
 ) -> (Runtime, std::net::TcpListener, Option<RustlsConfig>) {
     use std::env::current_exe;
@@ -429,6 +464,9 @@ fn daemonize_web_server(
     let mut cmd = Command::new(&exe);
     if let Some(ref config_path) = config_file_path {
         cmd.arg("--config").arg(config_path);
+    }
+    if let Some(ref config_dir) = config_dir {
+        cmd.arg("--config-dir").arg(config_dir);
     }
     cmd.arg("web").arg("--start");
     cmd.arg("--ip").arg(web_server_ip.to_string());

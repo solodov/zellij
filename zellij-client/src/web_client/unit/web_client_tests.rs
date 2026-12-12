@@ -32,6 +32,17 @@ mod web_client_tests {
 
     use std::time::{Duration, Instant};
 
+    async fn wait_until(within: Duration, condition: impl Fn() -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < within {
+            if condition() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        condition()
+    }
+
     async fn wait_for_server(port: u16, timeout: Duration) -> Result<(), String> {
         let start = Instant::now();
         let url = format!("http://127.0.0.1:{}/info/version", port);
@@ -109,6 +120,41 @@ mod web_client_tests {
 
         let version_text = response.text().expect("Failed to read response body");
         assert_eq!(version_text, VERSION);
+
+        server_handle.abort();
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_server_starts_without_config_file_path() {
+        // with no explicit config path and no default config directory on disk
+        // (`Config::default_config_file_path()` returns `None`), the server must still serve
+        let _ = delete_db();
+
+        let session_manager = Arc::new(MockSessionManager::new());
+        let client_os_api_factory = Arc::new(MockClientOsApiFactory::new());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+
+        let server_handle = tokio::spawn(serve_web_client(
+            Config::default(),
+            Options::default(),
+            None,
+            listener,
+            None,
+            Some(session_manager),
+            Some(client_os_api_factory),
+            addr.ip(),
+            port,
+        ));
+
+        wait_for_server(port, Duration::from_secs(5))
+            .await
+            .expect("Server failed to start");
 
         server_handle.abort();
 
@@ -458,7 +504,24 @@ mod web_client_tests {
             .await
             .expect("Failed to send terminal input");
 
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        wait_until(Duration::from_secs(10), || {
+            let sent: Vec<ClientToServerMsg> = factory_for_verification
+                .mock_apis
+                .lock()
+                .unwrap()
+                .values()
+                .flat_map(|mock_api| mock_api.get_sent_messages())
+                .collect();
+            sent.iter()
+                .any(|msg| matches!(msg, ClientToServerMsg::TerminalResize { .. }))
+                && sent.iter().any(|msg| {
+                    matches!(
+                        msg,
+                        ClientToServerMsg::Key { .. } | ClientToServerMsg::Action { .. }
+                    )
+                })
+        })
+        .await;
 
         let mock_apis = factory_for_verification.mock_apis.lock().unwrap();
         let mut found_resize = false;
@@ -1512,7 +1575,14 @@ mod web_client_tests {
 
         let (mut regular_terminal_sink, _regular_terminal_stream) = regular_terminal_ws.split();
 
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        wait_until(Duration::from_secs(10), || {
+            !session_manager_for_verification
+                .first_messages_sent
+                .lock()
+                .unwrap()
+                .is_empty()
+        })
+        .await;
 
         let regular_msg = {
             let all_messages = session_manager_for_verification
@@ -1568,7 +1638,15 @@ mod web_client_tests {
 
         let (mut readonly_terminal_sink, _readonly_terminal_stream) = readonly_terminal_ws.split();
 
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        wait_until(Duration::from_secs(10), || {
+            session_manager_for_verification
+                .first_messages_sent
+                .lock()
+                .unwrap()
+                .len()
+                >= 2
+        })
+        .await;
 
         let readonly_msg = {
             let all_messages = session_manager_for_verification
@@ -1677,7 +1755,14 @@ mod web_client_tests {
 
         let (mut terminal_sink, _terminal_stream) = terminal_ws.split();
 
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        wait_until(Duration::from_secs(10), || {
+            !session_manager_for_verification
+                .first_messages_sent
+                .lock()
+                .unwrap()
+                .is_empty()
+        })
+        .await;
 
         let all_messages = session_manager_for_verification
             .first_messages_sent
@@ -3043,6 +3128,8 @@ mod web_client_tests {
                 pane_count: 2,
                 connected_clients: 0,
                 creation_secs_ago: 120,
+                tabs: vec![],
+                web_sharing_disabled: false,
             },
             WebSessionInfo {
                 name: "alpha".to_owned(),
@@ -3051,6 +3138,8 @@ mod web_client_tests {
                 pane_count: 7,
                 connected_clients: 1,
                 creation_secs_ago: 5,
+                tabs: vec![],
+                web_sharing_disabled: false,
             },
         ]));
         let session_manager_for_verification = session_manager.clone();
@@ -3092,7 +3181,10 @@ mod web_client_tests {
         assert_eq!(body.sessions[0].pane_count, 7);
         assert_eq!(body.sessions[0].connected_clients, 1);
         assert_eq!(body.sessions[0].creation_secs_ago, 5);
-        assert!(!body.sessions[1].web_clients_allowed);
+        assert!(
+            body.sessions[1].web_clients_allowed,
+            "a full login reaches a session that is not shared"
+        );
 
         assert!(
             session_manager_for_verification
@@ -3109,6 +3201,71 @@ mod web_client_tests {
                 .unwrap()
                 .is_empty(),
             "listing sessions must not send any message to a zellij server"
+        );
+
+        server_handle.abort();
+        let _ = delete_db();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_live_view_endpoint_limits_read_only_logins_to_shared_sessions() {
+        let _ = delete_db();
+        let (full_token, _) = create_token(Some("full".to_string()), false).unwrap();
+        let (watch_token, _) = create_token(Some("watch".to_string()), true).unwrap();
+        let listed =
+            |name: &str, web_clients_allowed: bool, web_sharing_disabled: bool| WebSessionInfo {
+                name: name.to_owned(),
+                web_clients_allowed,
+                tab_count: 1,
+                pane_count: 1,
+                connected_clients: 0,
+                creation_secs_ago: 1,
+                tabs: vec![],
+                web_sharing_disabled,
+            };
+        let session_manager = Arc::new(MockSessionManager::with_listed_sessions(vec![
+            listed("private", false, false),
+            listed("shared", true, false),
+            listed("closed", false, true),
+        ]));
+        let (port, server_handle) = spawn_test_server_with_session_manager(session_manager).await;
+        let full = login_and_get_session_token(port, &full_token).await;
+        let watch = login_and_get_session_token(port, &watch_token).await;
+        let status_of = |result: Result<_, tokio_tungstenite::tungstenite::Error>| match result {
+            Ok(_) => 101,
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                response.status().as_u16()
+            },
+            Err(other) => panic!("expected an HTTP answer, got {:?}", other),
+        };
+        let mirror = |session: &str| format!("ws://127.0.0.1:{}/ws/mirror/{}", port, session);
+
+        assert_eq!(status_of(connect_async(mirror("shared")).await), 401);
+        assert_eq!(
+            status_of(connect_async_with_cookie(&mirror("private"), &full).await),
+            101
+        );
+        assert_eq!(
+            status_of(connect_async_with_cookie(&mirror("shared"), &full).await),
+            101
+        );
+        assert_eq!(
+            status_of(connect_async_with_cookie(&mirror("closed"), &full).await),
+            403
+        );
+        assert_eq!(
+            status_of(connect_async_with_cookie(&mirror("shared"), &watch).await),
+            101
+        );
+        assert_eq!(
+            status_of(connect_async_with_cookie(&mirror("private"), &watch).await),
+            403
+        );
+        assert_eq!(
+            status_of(connect_async_with_cookie(&mirror("nowhere"), &full).await),
+            404
         );
 
         server_handle.abort();
@@ -3226,6 +3383,606 @@ mod web_client_tests {
             Some(LayoutInfo::BuiltIn("welcome".to_owned())),
             "welcome=false must not record a pending welcome session"
         );
+    }
+
+    struct AttachedTestClient {
+        web_client_id: String,
+        control_sink: futures_util::stream::SplitSink<
+            tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+            Message,
+        >,
+        control_stream: futures_util::stream::SplitStream<
+            tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+        >,
+        terminal_stream: futures_util::stream::SplitStream<
+            tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+        >,
+        os_api: Arc<MockClientOsApi>,
+    }
+
+    impl AttachedTestClient {
+        async fn send_control(&mut self, payload: WebClientToWebServerControlMessagePayload) {
+            let message = WebClientToWebServerControlMessage {
+                web_client_id: self.web_client_id.clone(),
+                payload,
+            };
+            self.control_sink
+                .send(Message::Text(
+                    serde_json::to_string(&message).unwrap().into(),
+                ))
+                .await
+                .expect("failed to send a control message");
+        }
+
+        async fn next_control(&mut self) -> Option<serde_json::Value> {
+            self.next_control_within(Duration::from_secs(2)).await
+        }
+
+        async fn next_control_within(&mut self, within: Duration) -> Option<serde_json::Value> {
+            match timeout(within, self.control_stream.next()).await {
+                Ok(Some(Ok(Message::Text(text)))) => Some(serde_json::from_str(&text).unwrap()),
+                _ => None,
+            }
+        }
+
+        async fn next_terminal(&mut self) -> Option<Message> {
+            self.next_terminal_within(Duration::from_secs(2)).await
+        }
+
+        async fn next_terminal_within(&mut self, within: Duration) -> Option<Message> {
+            match timeout(within, self.terminal_stream.next()).await {
+                Ok(Some(Ok(message))) => Some(message),
+                _ => None,
+            }
+        }
+
+        async fn drain_terminal(&mut self) -> Vec<Message> {
+            let mut drained = vec![];
+            while let Some(message) = self.next_terminal_within(Duration::from_millis(300)).await {
+                drained.push(message);
+            }
+            drained
+        }
+
+        fn sent_to_session(&self) -> Vec<ClientToServerMsg> {
+            self.os_api.get_sent_messages()
+        }
+    }
+
+    async fn attach_test_client(
+        port: u16,
+        session_token: &str,
+        factory: &MockClientOsApiFactory,
+        structured: bool,
+    ) -> AttachedTestClient {
+        let extra_query = if structured { "&structured=true" } else { "" };
+        attach_test_client_with_query(port, session_token, factory, extra_query).await
+    }
+
+    async fn attach_test_client_with_query(
+        port: u16,
+        session_token: &str,
+        factory: &MockClientOsApiFactory,
+        extra_query: &str,
+    ) -> AttachedTestClient {
+        let web_client_id = create_client_session(port, session_token).await;
+        let os_api = factory
+            .mock_apis
+            .lock()
+            .unwrap()
+            .values()
+            .last()
+            .cloned()
+            .expect("the session request must have created a client os api");
+
+        let control_ws_url = format!(
+            "ws://127.0.0.1:{}/ws/control?web_client_id={}",
+            port, web_client_id
+        );
+        let (control_ws, _) = timeout(
+            Duration::from_secs(5),
+            connect_async_with_cookie(&control_ws_url, session_token),
+        )
+        .await
+        .expect("control websocket connection timed out")
+        .expect("failed to connect to the control websocket");
+        let (control_sink, control_stream) = control_ws.split();
+
+        let terminal_ws_url = format!(
+            "ws://127.0.0.1:{}/ws/terminal/structured-test-session?web_client_id={}&rows=24&cols=80{}",
+            port, web_client_id, extra_query
+        );
+        let (terminal_ws, _) = timeout(
+            Duration::from_secs(5),
+            connect_async_with_cookie(&terminal_ws_url, session_token),
+        )
+        .await
+        .expect("terminal websocket connection timed out")
+        .expect("failed to connect to the terminal websocket");
+        let (_terminal_sink, terminal_stream) = terminal_ws.split();
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        AttachedTestClient {
+            web_client_id,
+            control_sink,
+            control_stream,
+            terminal_stream,
+            os_api,
+        }
+    }
+
+    async fn spawn_structured_test_server() -> (
+        u16,
+        tokio::task::JoinHandle<()>,
+        Arc<MockClientOsApiFactory>,
+    ) {
+        let session_manager = Arc::new(MockSessionManager::with_all_sessions_existing());
+        let client_os_api_factory = Arc::new(MockClientOsApiFactory::new());
+        let factory_for_verification = client_os_api_factory.clone();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+
+        let temp_config_path = std::env::temp_dir().join("test_config.kdl");
+        let server_handle = tokio::spawn(serve_web_client(
+            Config::default(),
+            Options::default(),
+            Some(temp_config_path),
+            listener,
+            None,
+            Some(session_manager),
+            Some(client_os_api_factory),
+            addr.ip(),
+            port,
+        ));
+
+        wait_for_server(port, Duration::from_secs(5))
+            .await
+            .expect("Server failed to start");
+
+        (port, server_handle, factory_for_verification)
+    }
+
+    async fn spawn_recording_test_server(
+        config_file_path: PathBuf,
+    ) -> (
+        u16,
+        tokio::task::JoinHandle<()>,
+        Arc<MockClientOsApiFactory>,
+        Arc<Mutex<Vec<(String, ClientToServerMsg)>>>,
+    ) {
+        let session_manager = MockSessionManager::with_all_sessions_existing();
+        let first_messages = session_manager.first_messages_sent.clone();
+        let client_os_api_factory = Arc::new(MockClientOsApiFactory::new());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let server_handle = tokio::spawn(serve_web_client(
+            Config::default(),
+            Options::default(),
+            Some(config_file_path),
+            listener,
+            None,
+            Some(Arc::new(session_manager)),
+            Some(client_os_api_factory.clone()),
+            addr.ip(),
+            port,
+        ));
+        wait_for_server(port, Duration::from_secs(5))
+            .await
+            .expect("Server failed to start");
+        (port, server_handle, client_os_api_factory, first_messages)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_client_from_another_machine_attaches_with_the_way_home_and_the_web_servers_config() {
+        let _ = delete_db();
+        let (auth_token, _) =
+            create_token(Some("test_token_came_from".to_string()), false).expect("token");
+        let config_dir = std::env::temp_dir().join("came-from-config-dir");
+        let _ = crate::web_client::CONFIG_DIR.set(config_dir);
+        let config_file_path = std::env::temp_dir().join("came_from_config.kdl");
+        let (port, server_handle, factory, first_messages) =
+            spawn_recording_test_server(config_file_path.clone()).await;
+        let session_token = login_and_get_session_token(port, &auth_token).await;
+        let _client = attach_test_client_with_query(
+            port,
+            &session_token,
+            &factory,
+            "&came_from=A-laptop%20on%20laptop",
+        )
+        .await;
+        wait_until(Duration::from_secs(10), || {
+            !first_messages.lock().unwrap().is_empty()
+        })
+        .await;
+        let first_message = first_messages.lock().unwrap()[0].1.clone();
+        let ClientToServerMsg::AttachClient { cli_assets, .. } = first_message else {
+            panic!("expected an attach, got {:?}", first_message);
+        };
+        let home = zellij_utils::session_history::home_entry("A-laptop on laptop");
+        let switch_context = cli_assets.switch_context.expect("no switch context");
+        assert_eq!(switch_context.from_session, home);
+        assert!(switch_context.history.back.contains(home.as_ref().unwrap()));
+        assert_eq!(cli_assets.config_file_path, Some(config_file_path));
+        assert_eq!(
+            cli_assets.config_dir,
+            crate::web_client::CONFIG_DIR.get().cloned()
+        );
+        assert!(cli_assets.config_dir.is_some());
+        server_handle.abort();
+        let _ = revoke_token("test_token_came_from");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_remote_sessions_messages_for_an_enclosing_zellij_reach_its_client() {
+        let _ = delete_db();
+        let (auth_token, _) =
+            create_token(Some("test_token_nested_relay".to_string()), false).expect("token");
+        let (port, server_handle, factory) = spawn_structured_test_server().await;
+        let session_token = login_and_get_session_token(port, &auth_token).await;
+        let mut client = attach_test_client(port, &session_token, &factory, false).await;
+        client
+            .os_api
+            .queue_server_message(ServerToClientMsg::EmitNestedSessionFrame {
+                payload_bytes: vec![1, 2, 3],
+            });
+        let mut relayed = None;
+        while let Some(message) = client.next_control().await {
+            if message["type"] == "NestedSessionFrame" {
+                relayed = Some(message);
+                break;
+            }
+        }
+        let relayed = relayed.expect("the nested message did not reach the client");
+        assert_eq!(relayed["payload_bytes"], serde_json::json!([1, 2, 3]));
+        server_handle.abort();
+        let _ = revoke_token("test_token_nested_relay");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_structured_client_declares_itself_and_is_served_frames() {
+        let _ = delete_db();
+        let test_token_name = "test_token_structured_client";
+        let (auth_token, _) =
+            create_token(Some(test_token_name.to_string()), false).expect("token");
+
+        let (port, server_handle, factory) = spawn_structured_test_server().await;
+        let session_token = login_and_get_session_token(port, &auth_token).await;
+        let mut client = attach_test_client(port, &session_token, &factory, true).await;
+
+        wait_until(Duration::from_secs(10), || {
+            client
+                .sent_to_session()
+                .contains(&ClientToServerMsg::StructuredRenderSupport {
+                    supported: true,
+                    row_shifts: false,
+                })
+        })
+        .await;
+        let declarations = client.sent_to_session();
+        assert!(
+            declarations.contains(&ClientToServerMsg::StructuredRenderSupport {
+                supported: true,
+                row_shifts: false
+            }),
+            "a structured client must be declared to the session, got {:?}",
+            declarations
+        );
+        assert!(
+            declarations.contains(&ClientToServerMsg::KittyGraphicsSupport {
+                supported: true,
+                local_media: false
+            }),
+            "a remote structured client gets inline kitty graphics and no shared-file media, got {:?}",
+            declarations
+        );
+        assert!(
+            declarations.contains(&ClientToServerMsg::SixelSupport { supported: true }),
+            "a remote structured client gets sixel, got {:?}",
+            declarations
+        );
+        assert!(
+            !declarations.iter().any(|msg| matches!(
+                msg,
+                ClientToServerMsg::ForegroundColor { .. }
+                    | ClientToServerMsg::BackgroundColor { .. }
+                    | ClientToServerMsg::ColorRegisters { .. }
+            )),
+            "a window answers host queries with its own colours, so the web server seeds none \
+             on its behalf, got {:?}",
+            declarations
+        );
+
+        client
+            .os_api
+            .queue_server_message(ServerToClientMsg::RenderFrame {
+                frame: vec![7, 8, 9],
+            });
+        assert_eq!(
+            client.next_terminal().await,
+            Some(Message::Binary(vec![7, 8, 9].into())),
+            "a render frame must reach a structured client as a binary message"
+        );
+
+        client
+            .send_control(WebClientToWebServerControlMessagePayload::RenderFrameAck { seq: 42 })
+            .await;
+        wait_until(Duration::from_secs(10), || {
+            client
+                .sent_to_session()
+                .contains(&ClientToServerMsg::RenderFrameAck { seq: 42 })
+        })
+        .await;
+        assert!(
+            client
+                .sent_to_session()
+                .contains(&ClientToServerMsg::RenderFrameAck { seq: 42 }),
+            "an acknowledgement must reach the session, got {:?}",
+            client.sent_to_session()
+        );
+
+        client
+            .os_api
+            .queue_server_message(ServerToClientMsg::HostTerminalThemeChanged {
+                mode: zellij_utils::data::HostTerminalThemeMode::Light,
+            });
+        let theme = client.next_control().await.expect("no theme message");
+        assert_eq!(theme["type"], "HostTerminalThemeChanged");
+        assert_eq!(theme["mode"], "Light");
+
+        client
+            .os_api
+            .queue_server_message(ServerToClientMsg::ForwardQueryToHost {
+                token: 11,
+                query_bytes: b"\x1b]11;?\x07".to_vec(),
+                resolve_async: false,
+            });
+        let query = client.next_control().await.expect("no host query");
+        assert_eq!(query["type"], "ForwardQueryToHost");
+        assert_eq!(query["token"], 11);
+        assert!(
+            !client
+                .sent_to_session()
+                .iter()
+                .any(|msg| matches!(msg, ClientToServerMsg::ForwardedReplyFromHost { .. })),
+            "the web server must not answer a structured client's host query for it"
+        );
+
+        client
+            .send_control(
+                WebClientToWebServerControlMessagePayload::ForwardedReplyFromHost {
+                    token: 11,
+                    reply_bytes: b"\x1b]11;rgb:0000/0000/0000\x07".to_vec(),
+                },
+            )
+            .await;
+        wait_until(Duration::from_secs(10), || {
+            client.sent_to_session().iter().any(|msg| {
+                matches!(
+                    msg,
+                    ClientToServerMsg::ForwardedReplyFromHost { token: 11, .. }
+                )
+            })
+        })
+        .await;
+        assert!(
+            client
+                .sent_to_session()
+                .contains(&ClientToServerMsg::ForwardedReplyFromHost {
+                    token: 11,
+                    reply_bytes: b"\x1b]11;rgb:0000/0000/0000\x07".to_vec(),
+                }),
+            "the client's own reply must reach the pane, got {:?}",
+            client.sent_to_session()
+        );
+
+        let key = zellij_utils::data::KeyWithModifier::new(zellij_utils::data::BareKey::Char('a'))
+            .with_ctrl_modifier();
+        let mut mouse = zellij_utils::input::mouse::MouseEvent::new();
+        mouse.wheel_left = true;
+        client
+            .send_control(WebClientToWebServerControlMessagePayload::Key {
+                key: key.clone(),
+                raw_bytes: vec![0x01],
+                is_kitty_keyboard_protocol: false,
+            })
+            .await;
+        client
+            .send_control(WebClientToWebServerControlMessagePayload::Mouse { event: mouse })
+            .await;
+        client
+            .send_control(WebClientToWebServerControlMessagePayload::Paste {
+                chars: "pasted".to_owned(),
+            })
+            .await;
+        client
+            .send_control(WebClientToWebServerControlMessagePayload::Text {
+                chars: "\u{4f60}\u{597d}".to_owned(),
+            })
+            .await;
+        client
+            .send_control(WebClientToWebServerControlMessagePayload::Detach)
+            .await;
+        wait_until(Duration::from_secs(10), || {
+            client
+                .sent_to_session()
+                .contains(&ClientToServerMsg::Action {
+                    action: zellij_utils::input::actions::Action::Detach,
+                    terminal_id: None,
+                    client_id: None,
+                    is_cli_client: false,
+                })
+        })
+        .await;
+        let typed = client.sent_to_session();
+        assert!(
+            typed.contains(&ClientToServerMsg::Key {
+                key,
+                raw_bytes: vec![0x01],
+                is_kitty_keyboard_protocol: false,
+            }),
+            "a structured client's key reaches the session typed, got {:?}",
+            typed
+        );
+        for action in [
+            zellij_utils::input::actions::Action::MouseEvent { event: mouse },
+            zellij_utils::input::actions::Action::Paste {
+                chars: "pasted".to_owned(),
+                pane_id: None,
+            },
+            zellij_utils::input::actions::Action::WriteChars {
+                chars: "\u{4f60}\u{597d}".to_owned(),
+            },
+            zellij_utils::input::actions::Action::Detach,
+        ] {
+            assert!(
+                typed.contains(&ClientToServerMsg::Action {
+                    action: action.clone(),
+                    terminal_id: None,
+                    client_id: None,
+                    is_cli_client: false,
+                }),
+                "a structured client's {:?} reaches the session, got {:?}",
+                action,
+                typed
+            );
+        }
+
+        client.os_api.queue_server_message(ServerToClientMsg::Exit {
+            exit_reason: zellij_utils::ipc::ExitReason::NormalDetached,
+        });
+        let exit = client.next_control().await.expect("no exit message");
+        assert_eq!(
+            exit["type"], "Exit",
+            "a window is told why it left, rather than having it painted at it"
+        );
+        assert_eq!(exit["reason"], "NormalDetached");
+
+        server_handle.abort();
+        revoke_token(test_token_name).expect("Failed to revoke test token");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_browser_client_is_untouched_by_the_structured_path() {
+        let _ = delete_db();
+        let test_token_name = "test_token_browser_unchanged";
+        let (auth_token, _) =
+            create_token(Some(test_token_name.to_string()), false).expect("token");
+
+        let (port, server_handle, factory) = spawn_structured_test_server().await;
+        let session_token = login_and_get_session_token(port, &auth_token).await;
+        let mut client = attach_test_client(port, &session_token, &factory, false).await;
+
+        let declarations = client.sent_to_session();
+        assert!(
+            !declarations.iter().any(|msg| matches!(
+                msg,
+                ClientToServerMsg::StructuredRenderSupport { .. }
+                    | ClientToServerMsg::KittyGraphicsSupport { .. }
+                    | ClientToServerMsg::SixelSupport { .. }
+            )),
+            "a browser declares no render or graphics capability, got {:?}",
+            declarations
+        );
+
+        client
+            .os_api
+            .queue_server_message(ServerToClientMsg::Render {
+                content: "hello".to_owned(),
+            });
+        let rendered = client.drain_terminal().await;
+        assert!(
+            !rendered.is_empty() && rendered.iter().all(|m| matches!(m, Message::Text(_))),
+            "ansi output reaches a browser as text, got {:?}",
+            rendered
+        );
+
+        client
+            .os_api
+            .queue_server_message(ServerToClientMsg::RenderFrame {
+                frame: vec![7, 8, 9],
+            });
+        client
+            .os_api
+            .queue_server_message(ServerToClientMsg::HostTerminalThemeChanged {
+                mode: zellij_utils::data::HostTerminalThemeMode::Light,
+            });
+        client
+            .os_api
+            .queue_server_message(ServerToClientMsg::ForwardQueryToHost {
+                token: 11,
+                query_bytes: b"\x1b]11;?\x07".to_vec(),
+                resolve_async: false,
+            });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert!(
+            client
+                .next_terminal_within(Duration::from_millis(300))
+                .await
+                .is_none(),
+            "a browser must never be sent a render frame"
+        );
+        assert!(
+            client
+                .next_control_within(Duration::from_millis(300))
+                .await
+                .is_none(),
+            "a browser must be sent neither the theme mode nor a host query"
+        );
+        assert!(
+            client
+                .sent_to_session()
+                .contains(&ClientToServerMsg::ForwardedReplyFromHost {
+                    token: 11,
+                    reply_bytes: Vec::new(),
+                }),
+            "the browser path still answers a host query with an empty reply, got {:?}",
+            client.sent_to_session()
+        );
+        assert!(
+            client
+                .sent_to_session()
+                .iter()
+                .any(|msg| matches!(msg, ClientToServerMsg::ColorRegisters { .. })),
+            "the browser path still seeds the host-query cache from its configuration, got {:?}",
+            client.sent_to_session()
+        );
+
+        let before = client.sent_to_session().len();
+        client
+            .send_control(WebClientToWebServerControlMessagePayload::Detach)
+            .await;
+        client
+            .send_control(WebClientToWebServerControlMessagePayload::Paste {
+                chars: "pasted".to_owned(),
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            client.sent_to_session().len(),
+            before,
+            "a browser cannot reach the structured client's typed input lane, got {:?}",
+            client.sent_to_session()
+        );
+
+        server_handle.abort();
+        revoke_token(test_token_name).expect("Failed to revoke test token");
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -3421,7 +4178,9 @@ impl ClientOsApi for MockClientOsApi {
         _resize_receiver: Option<std::sync::mpsc::Receiver<()>>,
     ) {
     }
-    fn connect_to_server(&self, _path: &std::path::Path) {}
+    fn connect_to_server(&self, _path: &std::path::Path) -> std::io::Result<()> {
+        Ok(())
+    }
     fn load_palette(&self) -> Palette {
         Palette::default()
     }

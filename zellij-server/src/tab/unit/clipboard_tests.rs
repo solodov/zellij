@@ -1,5 +1,5 @@
 use super::{tab_tests::create_new_tab_with_copy_options, Tab};
-use crate::{plugins::PluginInstruction, screen::CopyOptions, ServerInstruction};
+use crate::{plugins::PluginInstruction, screen::{CopyOptions, ScreenInstruction}};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use zellij_utils::channels::{unbounded, ChannelWithContext, Receiver, SenderWithContext};
@@ -53,21 +53,21 @@ fn mouse_copy_falls_back_to_osc52_and_reports_the_actual_destination() {
         copy_on_select_command: Some(copy_command(dir.path(), &automatic)),
         ..CopyOptions::default()
     });
-    let (to_server, server_receiver): ChannelWithContext<ServerInstruction> = unbounded();
-    tab.senders.to_server = Some(SenderWithContext::new(to_server));
+    let (to_screen, screen_receiver): ChannelWithContext<ScreenInstruction> = unbounded();
+    tab.senders.to_screen = Some(SenderWithContext::new(to_screen));
 
     select_text_with_mouse(&mut tab);
     wait_for_copy(&automatic, "selected text");
     assert!(
         copy_events(&plugin_receiver).contains(&Event::CopyToClipboard(CopyDestination::Command))
     );
-    assert!(!has_osc52(&server_receiver));
+    assert!(!has_osc52(&screen_receiver));
 
     tab.copy_selection(1).unwrap();
     assert!(
         copy_events(&plugin_receiver).contains(&Event::CopyToClipboard(CopyDestination::System))
     );
-    assert!(has_osc52(&server_receiver));
+    assert!(has_osc52(&screen_receiver));
 
     // Removing the override during reload restores OSC52 for automatic copies too.
     tab.update_copy_options(&CopyOptions::default());
@@ -76,7 +76,7 @@ fn mouse_copy_falls_back_to_osc52_and_reports_the_actual_destination() {
     assert!(
         copy_events(&plugin_receiver).contains(&Event::CopyToClipboard(CopyDestination::System))
     );
-    assert!(has_osc52(&server_receiver));
+    assert!(has_osc52(&screen_receiver));
 }
 
 #[test]
@@ -218,12 +218,12 @@ fn copy_events(receiver: &Receiver<(PluginInstruction, ErrorContext)>) -> Vec<Ev
         .collect()
 }
 
-fn has_osc52(receiver: &Receiver<(ServerInstruction, ErrorContext)>) -> bool {
+fn has_osc52(receiver: &Receiver<(ScreenInstruction, ErrorContext)>) -> bool {
     receiver
         .try_iter()
         .any(|(instruction, _)| match instruction {
-            ServerInstruction::Render(Some(output)) => {
-                output.values().any(|text| text.contains("\x1b]52;"))
+            ScreenInstruction::SendVteInstructionToClients(_, instruction) => {
+                instruction.contains("\x1b]52;")
             },
             _ => false,
         })

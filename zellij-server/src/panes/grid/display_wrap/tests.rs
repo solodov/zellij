@@ -189,7 +189,7 @@ fn toggling_and_resize_keep_terminal_wrapping_intact() {
 #[test]
 fn alternate_screen_ignores_display_wrap_setting() {
     let mut grid = grid(3, 8, "before");
-    vte::Parser::new().advance(&mut grid, b"\x1b[?1049habcdefghijklmnop");
+    crate::vt_parser::Parser::new().feed(&mut grid, b"\x1b[?1049habcdefghijklmnop");
     assert!(!grid.uses_unwrapped_display());
     assert_eq!(rendered_lines(&mut grid)[..2], ["abcdefgh", "ijklmnop"]);
     select(&mut grid, position(0, 2), position(1, 3));
@@ -241,7 +241,7 @@ fn grid(height: usize, width: usize, content: &str) -> Grid {
         true,
         false,
     );
-    vte::Parser::new().advance(&mut grid, content.as_bytes());
+    crate::vt_parser::Parser::new().feed(&mut grid, content.as_bytes());
     grid.toggle_display_wrap();
     grid
 }

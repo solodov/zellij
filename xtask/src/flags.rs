@@ -41,6 +41,8 @@ xflags::xflags! {
 
         cmd proto {}
 
+        cmd manpage {}
+
         /// Bundle the web client frontend assets
         cmd assets {
             /// Verify the checked-in assets are up to date instead of writing them
@@ -104,6 +106,8 @@ xflags::xflags! {
         cmd test {
             /// Compile without web server support
             optional --no-web
+            /// Compile without the Zellij terminal
+            optional --no-terminal
             /// Arguments to pass after `cargo test --`
             repeated args: OsString
         }
@@ -149,6 +153,7 @@ pub enum XtaskCmd {
     Deprecated(Deprecated),
     Ci(Ci),
     Proto(Proto),
+    Manpage(Manpage),
     Assets(Assets),
     Publish(Publish),
     Make(Make),
@@ -201,6 +206,9 @@ pub struct BuildRelease {
 pub struct Proto;
 
 #[derive(Debug)]
+pub struct Manpage;
+
+#[derive(Debug)]
 pub struct Assets {
     pub check: bool,
 }
@@ -248,6 +256,7 @@ pub struct Test {
     pub args: Vec<OsString>,
 
     pub no_web: bool,
+    pub no_terminal: bool,
 }
 
 #[derive(Debug)]

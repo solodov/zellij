@@ -1,0 +1,128 @@
+themes {
+    acme {
+        text_unselected {
+            base 18 24 18
+            emphasis_0 95 61 214
+            emphasis_1 34 87 108
+            emphasis_2 34 87 108
+            emphasis_3 88 63 155
+            background 244 247 232
+        }
+        text_selected {
+            base 18 24 18
+            emphasis_0 95 61 214
+            emphasis_1 34 87 108
+            emphasis_2 31 91 42
+            emphasis_3 88 63 155
+            background 194 222 235
+        }
+        ribbon_unselected {
+            base 31 91 42
+            emphasis_0 154 63 53
+            emphasis_1 18 24 18
+            emphasis_2 34 87 108
+            emphasis_3 88 63 155
+            background 228 246 211
+        }
+        ribbon_selected {
+            base 228 246 211
+            emphasis_0 255 199 183
+            emphasis_1 255 217 158
+            emphasis_2 226 206 255
+            emphasis_3 169 225 243
+            background 31 91 42
+        }
+        ribbon_hover {
+            base 31 91 42
+            emphasis_0 154 63 53
+            emphasis_1 18 24 18
+            emphasis_2 34 87 108
+            emphasis_3 88 63 155
+            background 204 230 187
+        }
+        exit_code_success {
+            base 31 91 42
+            emphasis_0 34 87 108
+            emphasis_1 18 24 18
+            emphasis_2 88 63 155
+            emphasis_3 34 87 108
+            background 244 247 232
+        }
+        exit_code_error {
+            base 154 63 53
+            emphasis_0 184 101 43
+            emphasis_1 18 24 18
+            emphasis_2 69 88 73
+            emphasis_3 117 96 184
+            background 244 247 232
+        }
+        frame_selected {
+            base 31 91 42
+            emphasis_0 95 61 214
+            emphasis_1 90 174 198
+            emphasis_2 117 96 184
+            emphasis_3 184 101 43
+            background 244 247 232
+        }
+        frame_highlight {
+            base 95 61 214
+            emphasis_0 117 96 184
+            emphasis_1 184 101 43
+            emphasis_2 31 91 42
+            emphasis_3 31 91 42
+            background 228 246 211
+        }
+        table_title {
+            base 31 91 42
+            emphasis_0 95 61 214
+            emphasis_1 34 87 108
+            emphasis_2 31 91 42
+            emphasis_3 88 63 155
+            background 244 247 232
+        }
+        table_cell_unselected {
+            base 18 24 18
+            emphasis_0 95 61 214
+            emphasis_1 34 87 108
+            emphasis_2 31 91 42
+            emphasis_3 88 63 155
+            background 244 247 232
+        }
+        table_cell_selected {
+            base 31 91 42
+            emphasis_0 95 61 214
+            emphasis_1 34 87 108
+            emphasis_2 154 63 53
+            emphasis_3 88 63 155
+            background 194 222 235
+        }
+        list_unselected {
+            base 18 24 18
+            emphasis_0 95 61 214
+            emphasis_1 34 87 108
+            emphasis_2 31 91 42
+            emphasis_3 88 63 155
+            background 244 247 232
+        }
+        list_selected {
+            base 31 91 42
+            emphasis_0 95 61 214
+            emphasis_1 34 87 108
+            emphasis_2 154 63 53
+            emphasis_3 88 63 155
+            background 194 222 235
+        }
+        multiplayer_user_colors {
+            player_1 95 61 214
+            player_2 79 135 158
+            player_3 63 109 71
+            player_4 184 101 43
+            player_5 117 96 184
+            player_6 104 148 104
+            player_7 154 63 53
+            player_8 83 105 89
+            player_9 192 118 168
+            player_10 138 101 61
+        }
+    }
+}

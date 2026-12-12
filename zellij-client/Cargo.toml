@@ -51,7 +51,7 @@ signal-hook = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 daemonize = { workspace = true }
-nix = { workspace = true, features = ["fs"] }
+nix = { workspace = true, features = ["fs", "term"] }
 
 [target.'cfg(windows)'.dependencies]
 crossterm = { workspace = true }
@@ -62,17 +62,24 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+clap = { workspace = true }
 insta = "1.48"
 rcgen = "0.14"
 serde_json = "1.0"
-serial_test = "3.0"
+serial_test = "4.0"
 tempfile = "3"
 # `test-util` enables `tokio::time::pause` / `advance`, used by the
 # forward-timeout timer tests to drive virtual time deterministically.
 tokio = { workspace = true, features = ["test-util"] }
 
+[build-dependencies]
+anyhow = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+
 [features]
 unstable = []
+regenerate_web_assets = ["dep:anyhow", "dep:serde_json", "dep:sha2"]
 web_server_capability = [
     "dep:futures",
     "dep:axum",

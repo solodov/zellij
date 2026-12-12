@@ -2,7 +2,7 @@ use super::*;
 use std::time::Duration;
 
 fn report(status: &mut ProgramStatus, body: &str, now: Instant) {
-    assert!(status.preprocess(format!("\x1b]7501;{body}\x1b\\").as_bytes(), now).is_empty());
+    status.preprocess(format!("\x1b]7501;{body}\x1b\\").as_bytes(), now);
 }
 
 #[test]
@@ -149,7 +149,8 @@ fn invalid_reports_leave_records_and_activity_unchanged() {
     invalid.push(format!("state=done:title={}", BASE64.encode(vec![b'a'; 193])));
     invalid.push(format!("state=done:msg={}", BASE64.encode(vec![b'a'; 2049])));
     for body in invalid {
-        report(&mut status, &body, later);
+        let wire = format!("\x1b]7501;{body}\x1b\\");
+        assert!(status.preprocess(wire.as_bytes(), later).is_empty(), "{body}");
         assert_eq!(status.records.len(), 1, "{body}");
         assert_eq!(status.records[""].app.as_deref(), Some("keep"), "{body}");
         assert_eq!(status.busy_since(), Some(now), "{body}");
@@ -183,7 +184,7 @@ fn reports_are_atomic_across_every_chunk_boundary_and_both_terminators() {
             let mut status = ProgramStatus::default();
             let mut output = status.preprocess(&wire.as_bytes()[..split], now);
             output.extend(status.preprocess(&wire.as_bytes()[split..], now));
-            assert_eq!(output, b"beforeafter");
+            assert_eq!(output, wire.as_bytes());
             assert_eq!(status.busy_since(), Some(now));
         }
     }
@@ -216,7 +217,8 @@ fn exact_sequence_limit_is_accepted_but_one_more_byte_is_rejected() {
         for extra in [0, 1] {
             let wire = [prefix.as_slice(), &vec![b'a'; MAX_SEQUENCE_BYTES - prefix.len() - terminator.len() + extra], terminator].concat();
             let mut status = ProgramStatus::default();
-            assert!(status.preprocess(&wire, now).is_empty());
+            let expected = if extra == 0 { wire.as_slice() } else { &[] };
+            assert_eq!(status.preprocess(&wire, now), expected);
             assert_eq!(status.busy_since(), if extra == 0 { Some(now) } else { None });
         }
     }

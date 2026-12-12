@@ -6,6 +6,9 @@ pub mod api {
     pub mod command {
         include!("api.command.rs");
     }
+    pub mod diagnostics {
+        include!("api.diagnostics.rs");
+    }
     pub mod event {
         include!("api.event.rs");
     }
@@ -36,8 +39,14 @@ pub mod api {
     pub mod plugin_permission {
         include!("api.plugin_permission.rs");
     }
+    pub mod prompt {
+        include!("api.prompt.rs");
+    }
     pub mod resize {
         include!("api.resize.rs");
+    }
+    pub mod shared_plugin {
+        include!("api.shared_plugin.rs");
     }
     pub mod style {
         include!("api.style.rs");

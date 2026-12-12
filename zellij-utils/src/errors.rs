@@ -16,6 +16,7 @@ use colored::*;
 #[allow(unused_imports)] // used in set_panic_handler; may appear unused under wasm target
 use log::error;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::fmt::{Display, Error, Formatter};
 use std::path::PathBuf;
 
@@ -145,9 +146,115 @@ pub trait FatalError<T> {
 /// `FatalError::non_fatal`!
 fn discard_result<T>(_arg: anyhow::Result<T>) {}
 
+thread_local! {
+    /// While a [`SwallowedErrors`] guard is alive on this thread, `non_fatal`
+    /// also keeps the errors it swallows here.
+    static SWALLOWED: RefCell<Option<Vec<SwallowedError>>> = const { RefCell::new(None) };
+}
+
+/// The most errors one collection keeps.
+const SWALLOWED_MAX: usize = 8;
+
+/// Collects the errors swallowed on this thread while it lives: those
+/// [`FatalError::non_fatal`] logs, and those code logs itself and passes to
+/// [`note_swallowed_error`]. For code that wants to know about them: the
+/// plugin command handler reports them as that plugin's errors. Errors in
+/// work handed to another thread aren't seen. Collections nest: dropping one
+/// restores the one before.
+#[must_use]
+pub struct SwallowedErrors {
+    previous: Option<Option<Vec<SwallowedError>>>,
+}
+
+/// An error a command swallowed, as diagnostics may show it: `reason` while
+/// they redact, which holds nothing the plugin passed in, and `message`
+/// otherwise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwallowedError {
+    pub reason: String,
+    pub message: String,
+}
+
+/// What diagnostics say of an error's details while they redact.
+pub const DETAILS_IN_LOG: &str = "details in Zellij's log (redact_diagnostics is on)";
+
+/// An error's reason without its message, which carries the arguments it
+/// failed on: the I/O error kind and OS code when its chain has one.
+pub fn redacted_reason(error: &anyhow::Error) -> String {
+    for cause in error.chain() {
+        if let Some(io_error) = cause.downcast_ref::<std::io::Error>() {
+            let code = io_error
+                .raw_os_error()
+                .map(|code| format!(" (os error {code})"))
+                .unwrap_or_default();
+            return format!("{:?}{code}; {DETAILS_IN_LOG}", io_error.kind());
+        }
+    }
+    DETAILS_IN_LOG.to_string()
+}
+
+/// Starts collecting the errors `non_fatal` swallows on this thread.
+pub fn collect_swallowed_errors() -> SwallowedErrors {
+    let previous = SWALLOWED.with(|cell| cell.replace(Some(Vec::new())));
+    SwallowedErrors {
+        previous: Some(previous),
+    }
+}
+
+impl SwallowedErrors {
+    /// The errors swallowed so far, oldest first, each on one line; stops
+    /// collecting.
+    pub fn take(mut self) -> Vec<SwallowedError> {
+        self.restore()
+    }
+
+    fn restore(&mut self) -> Vec<SwallowedError> {
+        match self.previous.take() {
+            Some(previous) => SWALLOWED
+                .with(|cell| cell.replace(previous))
+                .unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+}
+
+impl Drop for SwallowedErrors {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+/// Keeps an error that was logged and not returned, if this thread is
+/// collecting them (see [`collect_swallowed_errors`]); otherwise does nothing.
+/// `reason` is what diagnostics show while they redact: it holds nothing the
+/// plugin passed in.
+pub fn note_swallowed_error(reason: &str, message: &str) {
+    keep_swallowed(|| SwallowedError {
+        reason: reason.to_string(),
+        message: message.to_string(),
+    });
+}
+
+/// Only formats the error while a collection wants it.
+fn keep_swallowed(error: impl FnOnce() -> SwallowedError) {
+    SWALLOWED.with(|cell| {
+        if let Ok(mut swallowed) = cell.try_borrow_mut() {
+            if let Some(swallowed) = swallowed.as_mut() {
+                if swallowed.len() < SWALLOWED_MAX {
+                    swallowed.push(error());
+                }
+            }
+        }
+    });
+}
+
 impl<T> FatalError<T> for anyhow::Result<T> {
     fn non_fatal(self) {
-        if self.is_err() {
+        if let Err(error) = &self {
+            keep_swallowed(|| SwallowedError {
+                reason: redacted_reason(error),
+                message: format!("{error:#}"),
+            });
             discard_result(self.context("a non-fatal error occurred").to_log());
         }
     }
@@ -217,6 +324,7 @@ pub enum ScreenContext {
     PluginBytes,
     Render,
     RenderToClients,
+    SendVteInstructionToClients,
     NewPane,
     OpenInPlaceEditor,
     ToggleFloatingPanes,
@@ -227,6 +335,7 @@ pub enum ScreenContext {
     HorizontalSplit,
     VerticalSplit,
     WriteCharacter,
+    KeyToPopup,
     ResizeIncreaseAll,
     ResizeIncreaseLeft,
     ResizeIncreaseDown,
@@ -261,6 +370,7 @@ pub enum ScreenContext {
     MovePaneRight,
     MovePaneLeft,
     Exit,
+    SessionEnding,
     ClearScreen,
     DumpScreen,
     DumpLayout,
@@ -290,6 +400,8 @@ pub enum ScreenContext {
     AcmeMaximizePane,
     EqualizeAcmeColumns,
     TogglePaneFrames,
+    ToggleStackListOrientation,
+    ToggleStackListOrientationWithPaneId,
     SetPaneFrameStyle,
     SetSelectable,
     ShowPluginCursor,
@@ -321,12 +433,22 @@ pub enum ScreenContext {
     TerminalForegroundColor,
     TerminalColorRegisters,
     SetKittyGraphicsSupport,
+    SetKittyZlibSupport,
     SetSixelSupport,
+    SetStructuredRenderSupport,
+    SetClipboardPasteSupport,
+    PasteFromClipboard,
+    RenderFrameAck,
     ForwardHostQuery,
     NestedSessionMessageFromPane,
+    PromptReturnedInPane,
     NestedGuestPingTick,
     NestedSessionMessageFromHost,
+    GetNestedSessionKeybinds,
     GuestModalChoice,
+    ConfirmQuit,
+    SetOnQuit,
+    CloseDialogueAnswer,
     ForwardedReplyFromHost,
     ResumePaneAfterForward,
     HostTerminalThemeChanged,
@@ -360,6 +482,8 @@ pub enum ScreenContext {
     ForwardDesktopNotifications,
     PreviousSwapLayout,
     NextSwapLayout,
+    ApplyTiledSwapLayout,
+    ApplyFloatingSwapLayout,
     OverrideLayout,
     OverrideLayoutComplete,
     QueryTabNames,
@@ -390,6 +514,8 @@ pub enum ScreenContext {
     NewInPlacePluginPane,
     SerializeLayoutForResurrection,
     RenameSession,
+    UpdateSessionNameDraft,
+    UndoRenameSession,
     DumpLayoutToPlugin,
     GetFocusedPaneInfo,
     GetPaneInfo,
@@ -423,21 +549,66 @@ pub enum ScreenContext {
     BreakPanesToNewTab,
     BreakPanesToTabWithIndex,
     ListClientsToPlugin,
+    RequestDiagnostics,
     TogglePanePinned,
     SetFloatingPanePinned,
     StackPanes,
     ChangeFloatingPanesCoordinates,
     TogglePaneBorderless,
     SetPaneBorderless,
+    SetPaneBorderStyle,
     AddHighlightPaneFrameColorOverride,
     GroupAndUngroupPanes,
     HighlightAndUnhighlightPanes,
     FloatMultiplePanes,
     EmbedMultiplePanes,
     TogglePaneInGroup,
+    TogglePaneIdInGroup,
+    StartRenamePaneWithPaneId,
+    StartRenameTabWithTabId,
+    OpenContextMenu,
+    OpenContextMenuFromPlugin,
+    OpenPluginPopup,
+    OpenSessionCard,
+    TerminalInputSubmitted,
+    TerminalEscapePressed,
+    ToggleSessionCard,
+    WaitForPaneExit,
+    SetPopupFocused,
+    PopupToFloatingPane,
+    ShowSwapLayoutNotification,
+    SetSwapLayoutNotification,
+    ToggleBars,
+    HideBars,
+    ShowBars,
+    HideBarByPaneId,
+    SetHiddenBarsNotification,
+    SetModeHintsWhenBarsHidden,
+    SetGraphemeClusters,
+    GetSessionPreview,
+    GetSessionAttention,
+    GlobalAttentionUpdate,
+    RemoteAttentionUpdate,
+    ClientSessionHistory,
+    GoToNextAttention,
+    MarkPaneSeen,
+    MarkAllSeen,
+    SessionPaneCommand,
+    OpenPipePopup,
+    OpenPromptPopup,
+    AddPopup,
+    SetPopupSize,
+    RevealPopup,
+    CloseTopPopup,
+    ScrollPopup,
+    DismissInfoPopups,
+    UpdateContextMenuConfig,
+    UpdateMousebinds,
+    GetContextMenuItemActions,
     ToggleGroupMarking,
     SessionSharingStatusChange,
     SetMouseSelectionSupport,
+    SetPaneCollapsed,
     InterceptKeyPresses,
     ClearKeyPressesIntercepts,
     ReplacePaneWithExistingPane,
@@ -451,6 +622,9 @@ pub enum ScreenContext {
     DesktopNotificationResponse,
     SubscribeToPaneRenders,
     NotifyPaneClosedToSubscribers,
+    SubscribeToEvents,
+    NotifyEventSubscribers,
+    PaneMirror,
     // Pane-targeting CLI variants
     ScrollUpWithPaneId,
     ScrollDownWithPaneId,
@@ -478,7 +652,10 @@ pub enum ScreenContext {
     ToggleFloatingPanesWithTabId,
     PreviousSwapLayoutWithTabId,
     NextSwapLayoutWithTabId,
+    ApplyTiledSwapLayoutWithTabId,
+    ApplyFloatingSwapLayoutWithTabId,
     MoveTabWithTabId,
+    MoveTabToPosition,
     UpdateBackgroundPluginSubscriptions,
     ClearHintTextCache,
     BroadcastModeUpdate,
@@ -486,6 +663,15 @@ pub enum ScreenContext {
     FocusHostSession,
     FocusGuestSession,
     ToggleHostFullscreen,
+    AttentionIdleCheck,
+    AttentionForegroundChanged,
+    MutePane,
+    IgnorePaneOutput,
+    WatchPane,
+    MuteTab,
+    MuteSession,
+    AttentionCommandPaneStarted,
+    SetAttentionConfig,
 }
 
 /// Stack call representations corresponding to the different types of [`PtyInstruction`]s.
@@ -500,6 +686,7 @@ pub enum PtyContext {
     NewTab,
     OverrideLayout,
     ClosePane,
+    ClosePaneThatWasNotCreated,
     CloseTab,
     ReRunCommandInPane,
     RunCommandInShellInPane,
@@ -522,6 +709,9 @@ pub enum PtyContext {
     GetPaneCwd,
     UpdateAndReportCwds,
     NotifyCwdFromOsc7,
+    RunInBackground,
+    SetResurrectCommand,
+    PromptReturned,
     Exit,
 }
 
@@ -533,12 +723,15 @@ pub enum PluginContext {
     Update,
     Render,
     Unload,
+    LoadPopup,
     Reload,
     ReloadPluginWithId,
     Resize,
     Exit,
     AddClient,
     RemoveClient,
+    UpdatePluginTabIndices,
+    UpdateClientVisiblePlugins,
     NewTab,
     OverrideLayout,
     ApplyCachedEvents,
@@ -550,6 +743,12 @@ pub enum PluginContext {
     DumpLayout,
     LogLayoutToHd,
     CliPipe,
+    SetCliPipeExitCode,
+    PipePopupFailed,
+    PromptRequest,
+    PromptReplied,
+    PromptPopupFailed,
+    WithdrawPrompt,
     Message,
     CachePluginEvents,
     MessageFromPlugin,
@@ -560,18 +759,32 @@ pub enum PluginContext {
     ListClientsMetadata,
     Reconfigure,
     FailedToWriteConfigToDisk,
+    ConfigWasWrittenToDisk,
+    ConfigChangesDropped,
+    ConfigFileChangedSinceRead,
     ListClientsToPlugin,
+    DeliverDiagnostics,
+    RecordPluginError,
+    ApiTraceSubscriptionsChanged,
+    RedactDiagnostics,
+    FlushApiTrace,
     ChangePluginHostDir,
     WebServerStarted,
     FailedToStartWebServer,
     PaneRenderReport,
     UserInput,
     LayoutListUpdate,
+    KeybindPresetListUpdate,
+    GlobalAttentionUpdate,
+    SessionHistoryUpdate,
     RequestStateUpdateForPlugin,
+    RegisterSettingsEntry,
+    UnregisterSettingsEntry,
     UpdateSessionSaveTime,
     GetLastSessionSaveTime,
     DetectPluginConfigChanges,
     HighlightClicked,
+    PopupBecamePane,
 }
 
 /// Stack call representations corresponding to the different types of [`ClientInstruction`]s.
@@ -589,15 +802,17 @@ pub enum ClientContext {
     OwnClientId,
     SwitchSession,
     SetSynchronisedOutput,
+    OuterGraphemeClusterMode,
     UnblockCliPipeInput,
     CliPipeOutput,
     QueryTerminalSize,
     WriteConfigToDisk,
-    StartWebServer,
     RenamedSession,
     ConfigFileUpdated,
     ForwardQueryToHost,
     EmitNestedSessionFrame,
+    HostProgramStatus,
+    HostProgramStatusSupported,
 }
 
 /// Stack call representations corresponding to the different types of [`ServerInstruction`]s.
@@ -616,6 +831,10 @@ pub enum ServerContext {
     Log,
     LogError,
     SwitchSession,
+    SwitchSessionAndCloseCurrent,
+    HistoryMove,
+    TerminalCommandSubmitted,
+    SessionRenamed,
     UnblockCliPipeInput,
     CliPipeOutput,
     AssociatePipeWithClient,
@@ -624,8 +843,24 @@ pub enum ServerContext {
     ChangeModeForAllClients,
     Reconfigure,
     ConfigWrittenToDisk,
+    TerminalSettingsChanged,
+    FontFamilies,
+    AdoptSessionHistory,
     FailedToWriteConfigToDisk,
     RebindKeys,
+    ReplaceConfigBlocks,
+    ResetKeys,
+    ResetMousebinds,
+    ReadConfig,
+    RevertConfig,
+    UnsetConfigSetting,
+    SaveConfig,
+    OverwriteConfigFile,
+    ReloadConfigFile,
+    CopyKeybindPreset,
+    SaveKeybindsAsPreset,
+    WriteThemeFile,
+    DeleteThemeFile,
     StartWebServer,
     ShareCurrentSession,
     StopSharingCurrentSession,
@@ -637,6 +872,9 @@ pub enum ServerContext {
     ForwardQueryToHost,
     KeyPassthroughChanged,
     EmitNestedSessionFrameToClient,
+    HostProgramStatus,
+    PopupStateChanged,
+    HostTerminalThemeModeChanged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -657,6 +895,7 @@ pub enum BackgroundJobContext {
     ReportLayoutInfo,
     ForgetSessionState,
     RunCommand,
+    RunInBackground,
     WebRequest,
     ReportPluginList,
     ListWebSessions,
@@ -664,6 +903,8 @@ pub enum BackgroundJobContext {
     HighlightPanesWithMessage,
     QueryZellijWebServerStatus,
     ClearHelpText,
+    RevealPopup,
+    MirrorTick,
     ClearCommandOutputFlash,
     ShowAcmeHoverHelp,
     FlashPaneBell,
@@ -672,6 +913,14 @@ pub enum BackgroundJobContext {
     StopFlashTabBell,
     StartNestedGuestPing,
     StopNestedGuestPing,
+    TrimAllocator,
+    SessionSuggestions,
+    SessionPreview,
+    SavedSessionPreview,
+    PeerAttention,
+    RemoteServers,
+    AttentionIdleCheck,
+    ReportHostProgramStatus,
     Exit,
 }
 
@@ -996,5 +1245,88 @@ mod not_wasm {
                 },
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod swallowed_errors_tests {
+    use super::{
+        collect_swallowed_errors, note_swallowed_error, redacted_reason, FatalError,
+        SwallowedError, DETAILS_IN_LOG, SWALLOWED_MAX,
+    };
+    use anyhow::{anyhow, Context};
+
+    fn swallow(message: &str) {
+        Err::<(), _>(anyhow!(message.to_string()))
+            .context("while testing")
+            .non_fatal();
+    }
+
+    fn messages(errors: Vec<SwallowedError>) -> Vec<String> {
+        errors.into_iter().map(|error| error.message).collect()
+    }
+
+    #[test]
+    fn swallowed_errors_are_collected_while_asked_for() {
+        swallow("before anyone asked");
+        let collecting = collect_swallowed_errors();
+        swallow("first");
+        Ok::<(), anyhow::Error>(()).non_fatal();
+        swallow("second");
+        assert_eq!(
+            messages(collecting.take()),
+            vec!["while testing: first", "while testing: second"]
+        );
+        swallow("after");
+        assert!(collect_swallowed_errors().take().is_empty());
+    }
+
+    #[test]
+    fn collections_nest_and_are_bounded() {
+        let outer = collect_swallowed_errors();
+        swallow("outer");
+        {
+            let inner = collect_swallowed_errors();
+            for n in 0..SWALLOWED_MAX + 3 {
+                swallow(&format!("inner {n}"));
+            }
+            assert_eq!(inner.take().len(), SWALLOWED_MAX);
+        }
+        let dropped = collect_swallowed_errors();
+        swallow("never taken");
+        drop(dropped);
+        assert_eq!(messages(outer.take()), vec!["while testing: outer"]);
+    }
+
+    #[test]
+    fn errors_logged_by_hand_are_collected_too() {
+        note_swallowed_error("nobody", "nobody is collecting");
+        let collecting = collect_swallowed_errors();
+        swallow("through non_fatal");
+        note_swallowed_error("logged by …", "logged by hand");
+        let collected = collecting.take();
+        assert_eq!(
+            messages(collected.clone()),
+            vec!["while testing: through non_fatal", "logged by hand"]
+        );
+        assert_eq!(collected[1].reason, "logged by …");
+    }
+
+    #[test]
+    fn a_redacted_reason_keeps_the_error_kind_not_its_message() {
+        let not_found = anyhow::Error::from(std::io::Error::from_raw_os_error(2))
+            .context("failed to read /home/me/secret");
+        let reason = redacted_reason(&not_found);
+        assert!(reason.starts_with("NotFound (os error 2); "), "{reason}");
+        assert!(!reason.contains("secret"), "{reason}");
+        let plain = anyhow!("worker \"x\" y should not be named").context("post message");
+        assert_eq!(redacted_reason(&plain), DETAILS_IN_LOG);
+    }
+
+    #[test]
+    fn other_threads_errors_are_not_collected() {
+        let collecting = collect_swallowed_errors();
+        std::thread::spawn(|| swallow("elsewhere")).join().unwrap();
+        assert!(collecting.take().is_empty());
     }
 }

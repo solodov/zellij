@@ -13,6 +13,7 @@ use zellij_utils::{
     logging::debug_to_file,
 };
 
+const READ_BUFFER_SIZE: usize = 65536;
 const WRITE_AFTER_INITIAL_OUTPUT_QUIET_FOR: Duration = Duration::from_millis(100);
 
 pub(crate) struct TerminalBytes {
@@ -59,7 +60,6 @@ impl TerminalBytes {
 
         let mut err_ctx = get_current_ctx();
         err_ctx.add_call(ContextType::AsyncTask);
-        let mut buf = [0u8; 65536];
         let mut waiting_for_initial_output_to_settle = false;
         loop {
             let read_result = if waiting_for_initial_output_to_settle
@@ -67,7 +67,7 @@ impl TerminalBytes {
             {
                 match timeout(
                     WRITE_AFTER_INITIAL_OUTPUT_QUIET_FOR,
-                    self.async_reader.read(&mut buf),
+                    self.async_reader.read_chunk(READ_BUFFER_SIZE),
                 )
                 .await
                 {
@@ -85,27 +85,23 @@ impl TerminalBytes {
                     },
                 }
             } else {
-                self.async_reader.read(&mut buf).await
+                self.async_reader.read_chunk(READ_BUFFER_SIZE).await
             };
 
             match read_result {
-                Ok(0) => break, // EOF
+                Ok(bytes) if bytes.is_empty() => break,
                 Err(err) => {
                     log::error!("{}", err);
                     break;
                 },
-                Ok(n_bytes) => {
+                Ok(bytes) => {
                     self.activity_flag.store(true, Ordering::Relaxed);
-                    let bytes = &buf[..n_bytes];
                     if self.debug {
-                        let _ = debug_to_file(bytes, self.terminal_id as i32);
+                        let _ = debug_to_file(&bytes, self.terminal_id as i32);
                     }
-                    self.async_send_to_screen(ScreenInstruction::PtyBytes(
-                        self.terminal_id,
-                        bytes.to_vec(),
-                    ))
-                    .await
-                    .with_context(err_context)?;
+                    self.async_send_to_screen(ScreenInstruction::PtyBytes(self.terminal_id, bytes))
+                        .await
+                        .with_context(err_context)?;
                     // Shell startup can produce several output bursts before the prompt. Wait
                     // until those bursts go quiet before injecting restored command input.
                     waiting_for_initial_output_to_settle =

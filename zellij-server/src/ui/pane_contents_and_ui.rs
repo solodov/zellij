@@ -7,7 +7,7 @@ use crate::ui::pane_boundaries_frame::{FrameParams, PaneTitleStatus, StackListEn
 use crate::ClientId;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
-use zellij_utils::data::{client_id_to_colors, InputMode, PaletteColor, Style};
+use zellij_utils::data::{client_slot_to_colors, BorderStyle, InputMode, PaletteColor, Style};
 use zellij_utils::errors::prelude::*;
 use zellij_utils::pane_size::PaneGeom;
 
@@ -57,10 +57,12 @@ pub struct PaneContentsAndUi<'a> {
     output: &'a mut Output,
     style: Style,
     focused_clients: Vec<ClientId>,
+    client_display_slots: HashMap<ClientId, usize>,
     multiple_users_exist_in_session: bool,
     z_index: Option<usize>,
     pane_is_stacked_under: bool,
     pane_is_stacked_over: bool,
+    stacked_render_override: Option<bool>,
     should_draw_pane_frames: bool,
     frameless_title_fills_width: bool,
     frameless_title_on_previous_line: bool,
@@ -74,10 +76,12 @@ pub struct PaneContentsAndUi<'a> {
     stack_list_entry_width: Option<usize>,
     stack_list_entry_is_selected: bool,
     stack_list_entry_stack_is_focused: bool,
+    stack_list_entry_is_in_row: bool,
     blank_title: bool,
     mouse_scroll_resize: bool,
     mouse_hover_tips: bool,
     dimmed_for_clients: HashSet<ClientId>,
+    live_views: Option<crate::pane_mirror::SharedLiveViews>,
 }
 
 impl<'a> PaneContentsAndUi<'a> {
@@ -92,6 +96,7 @@ impl<'a> PaneContentsAndUi<'a> {
         mouse_hover_pane_id: &HashMap<ClientId, PaneId>,
         current_pane_group: HashMap<ClientId, Vec<PaneId>>,
         dimmed_for_clients: HashSet<ClientId>,
+        client_display_slots: &HashMap<ClientId, usize>,
     ) -> Self {
         let mut focused_clients: Vec<ClientId> = active_panes
             .iter()
@@ -99,6 +104,7 @@ impl<'a> PaneContentsAndUi<'a> {
             .map(|(c_id, _p_id)| *c_id)
             .collect();
         focused_clients.sort_unstable();
+        let client_display_slots = client_display_slots.clone();
         let mouse_is_hovering_over_pane_for_clients = mouse_hover_pane_id
             .iter()
             .filter_map(|(client_id, pane_id)| {
@@ -114,10 +120,12 @@ impl<'a> PaneContentsAndUi<'a> {
             output,
             style,
             focused_clients,
+            client_display_slots,
             multiple_users_exist_in_session,
             z_index,
             pane_is_stacked_under: frame_options.pane_is_stacked_under,
             pane_is_stacked_over: frame_options.pane_is_stacked_over,
+            stacked_render_override: None,
             should_draw_pane_frames: frame_options.should_draw_pane_frames,
             frameless_title_fills_width: frame_options.frameless_title_fills_width,
             frameless_title_on_previous_line: frame_options.frameless_title_on_previous_line,
@@ -131,11 +139,58 @@ impl<'a> PaneContentsAndUi<'a> {
             stack_list_entry_width: None,
             stack_list_entry_is_selected: false,
             stack_list_entry_stack_is_focused: false,
+            stack_list_entry_is_in_row: false,
             blank_title: false,
             mouse_scroll_resize: frame_options.mouse_scroll_resize,
             mouse_hover_tips: frame_options.mouse_hover_tips,
             dimmed_for_clients,
+            live_views: None,
         }
+    }
+    pub fn set_stacked_render_override(&mut self, stacked: bool) {
+        self.stacked_render_override = Some(stacked);
+    }
+    pub fn set_live_views(&mut self, live_views: crate::pane_mirror::SharedLiveViews) {
+        self.live_views = Some(live_views);
+    }
+    fn render_live_view_for_client(
+        &mut self,
+        client_id: ClientId,
+        plugin_redrew: bool,
+    ) -> Result<()> {
+        let PaneId::Plugin(plugin_pane_id) = self.pane.pid() else {
+            return Ok(());
+        };
+        let Some(live_views) = self.live_views.as_ref() else {
+            return Ok(());
+        };
+        let content = crate::pane_mirror::LiveViewRect::new(
+            self.pane.get_content_x(),
+            self.pane.get_content_y(),
+            self.pane.get_content_columns(),
+            self.pane.get_content_rows(),
+        );
+        let link_handler = self.output.link_handler();
+        let chunks = live_views.borrow_mut().draw(
+            &(plugin_pane_id, client_id),
+            &content,
+            plugin_redrew,
+            link_handler.as_ref(),
+        );
+        if !chunks.is_empty() {
+            self.output
+                .add_character_chunks_to_client(client_id, chunks, self.z_index)
+                .with_context(|| {
+                    format!("failed to render the live view for client {client_id}")
+                })?;
+        }
+        Ok(())
+    }
+    fn display_slot_of(&self, client_id: ClientId) -> usize {
+        self.client_display_slots
+            .get(&client_id)
+            .copied()
+            .unwrap_or(0)
     }
     fn frame_is_dimmed_for_client(&self, client_id: ClientId) -> bool {
         self.dimmed_for_clients.contains(&client_id) && !self.focused_clients.contains(&client_id)
@@ -154,10 +209,12 @@ impl<'a> PaneContentsAndUi<'a> {
         stack_list_entry_width: Option<usize>,
         stack_list_entry_is_selected: bool,
         stack_list_entry_stack_is_focused: bool,
+        stack_list_entry_is_in_row: bool,
     ) {
         self.stack_list_entry_width = stack_list_entry_width;
         self.stack_list_entry_is_selected = stack_list_entry_is_selected;
         self.stack_list_entry_stack_is_focused = stack_list_entry_stack_is_focused;
+        self.stack_list_entry_is_in_row = stack_list_entry_is_in_row;
     }
     pub fn render_pane_contents_to_multiple_clients(
         &mut self,
@@ -204,16 +261,23 @@ impl<'a> PaneContentsAndUi<'a> {
                     );
                 }
             }
+        } else if let Some(deadline) = self.pane.synchronized_render_deadline() {
+            // The pane still needs a render even if the application emits no more bytes.
+            let pending = &mut self.output.synchronized_render_deadline;
+            *pending = Some(pending.map_or(deadline, |previous| previous.min(deadline)));
         }
         Ok(())
     }
     pub fn render_pane_contents_for_client(&mut self, client_id: ClientId) -> Result<()> {
         let err_context = || format!("failed to render pane contents for client {client_id}");
 
+        let rendered = self
+            .pane
+            .render(Some(client_id))
+            .with_context(err_context)?;
+        let plugin_redrew = rendered.is_some();
         if let Some((character_chunks, raw_vte_output, sixel_image_chunks, kitty_image_chunks)) =
-            self.pane
-                .render(Some(client_id))
-                .with_context(err_context)?
+            rendered
         {
             self.output
                 .add_character_chunks_to_client(client_id, character_chunks, self.z_index)
@@ -241,7 +305,7 @@ impl<'a> PaneContentsAndUi<'a> {
                 );
             }
         }
-        Ok(())
+        self.render_live_view_for_client(client_id, plugin_redrew)
     }
     pub fn client_has_guest_modal(&self, client_id: ClientId) -> bool {
         self.pane.guest_modal_selection(client_id).is_some()
@@ -253,6 +317,7 @@ impl<'a> PaneContentsAndUi<'a> {
     pub fn render_guest_modal_for_client(&mut self, client_id: ClientId) -> Result<()> {
         let err_context = || format!("failed to render guest modal for client {client_id}");
         let selection = self.pane.guest_modal_selection(client_id).unwrap_or(0);
+        let hovered = self.pane.guest_modal_hover(client_id);
         let session_name = self
             .pane
             .guest_session_name()
@@ -270,6 +335,7 @@ impl<'a> PaneContentsAndUi<'a> {
             &self.style,
             &session_name,
             selection,
+            hovered,
             &shortcuts,
         );
         self.output
@@ -293,8 +359,8 @@ impl<'a> PaneContentsAndUi<'a> {
                 .with_context(|| {
                     format!("failed to render fake cursor if needed for client {client_id}")
                 })?;
-            if let Some(colors) = client_id_to_colors(
-                *fake_cursor_client_id,
+            if let Some(colors) = client_slot_to_colors(
+                self.display_slot_of(*fake_cursor_client_id),
                 self.style.colors.multiplayer_user_colors,
             ) {
                 let cursor_is_visible = self
@@ -313,16 +379,12 @@ impl<'a> PaneContentsAndUi<'a> {
                     })
                     .unwrap_or(false);
                 if cursor_is_visible {
-                    if let Some(vte_output) = self.pane.render_fake_cursor(colors.0, colors.1) {
-                        self.output.add_post_vte_instruction_to_client(
+                    if let Some(fake_cursor) = self.pane.render_fake_cursor(colors.0, colors.1) {
+                        self.output.add_character_chunks_to_client(
                             client_id,
-                            &format!(
-                                "\u{1b}[{};{}H\u{1b}[m{}",
-                                self.pane.y() + 1,
-                                self.pane.x() + 1,
-                                vte_output
-                            ),
-                        );
+                            vec![fake_cursor],
+                            self.z_index,
+                        )?;
                     }
                 }
             }
@@ -376,7 +438,9 @@ impl<'a> PaneContentsAndUi<'a> {
         } else {
             None
         };
-        let pane_is_stacked = self.pane.current_geom().is_stacked();
+        let pane_is_stacked = self
+            .stacked_render_override
+            .unwrap_or_else(|| self.pane.current_geom().is_stacked());
         let pane_is_in_group = self
             .current_pane_group
             .get(&client_id)
@@ -387,6 +451,7 @@ impl<'a> PaneContentsAndUi<'a> {
             label: self.pane.stack_list_entry_label(),
             is_selected: self.stack_list_entry_is_selected,
             stack_is_focused: self.stack_list_entry_stack_is_focused,
+            is_in_row: self.stack_list_entry_is_in_row,
             is_emphasized: pane_is_in_group
                 || (self
                     .mouse_is_hovering_over_pane_for_clients
@@ -395,6 +460,7 @@ impl<'a> PaneContentsAndUi<'a> {
         });
         let frame_is_dimmed = self.frame_is_dimmed_for_client(client_id);
         let guest_choice_indicator = self.pane.guest_choice_indicator(client_id);
+        let border_style = self.border_style(pane_is_floating);
         let title_status = PaneTitleStatus {
             display_wrap_enabled: self.pane.display_wrap_enabled(),
             spinner: if self.acme_title {
@@ -412,7 +478,9 @@ impl<'a> PaneContentsAndUi<'a> {
                 focused_client,
                 is_main_client: pane_focused_for_client_id,
                 other_focused_clients: vec![],
+                other_focused_client_slots: vec![],
                 style: self.style,
+                border_style,
                 color: frame_color.map(|c| c.0),
                 other_cursors_exist_in_session: false,
                 pane_is_stacked_over: self.pane_is_stacked_over,
@@ -446,8 +514,13 @@ impl<'a> PaneContentsAndUi<'a> {
             FrameParams {
                 focused_client,
                 is_main_client: pane_focused_for_client_id,
+                other_focused_client_slots: other_focused_clients
+                    .iter()
+                    .map(|c_id| self.display_slot_of(*c_id))
+                    .collect(),
                 other_focused_clients,
                 style: self.style,
+                border_style,
                 color: frame_color.map(|c| c.0),
                 other_cursors_exist_in_session: self.multiple_users_exist_in_session,
                 pane_is_stacked_over: self.pane_is_stacked_over,
@@ -498,6 +571,14 @@ impl<'a> PaneContentsAndUi<'a> {
 
         Ok(())
     }
+    pub fn border_style(&self, pane_is_floating: bool) -> BorderStyle {
+        let base = if pane_is_floating {
+            self.style.floating_border_style
+        } else {
+            self.style.border_style
+        };
+        self.pane.border_style_override().apply_to(base)
+    }
     pub fn render_pane_boundaries(
         &self,
         client_id: ClientId,
@@ -508,12 +589,16 @@ impl<'a> PaneContentsAndUi<'a> {
         pane_is_on_bottom_of_stack: bool,
     ) {
         let color = self.frame_color(client_id, client_mode, session_is_mirrored);
+        let pane_is_floating = false;
         boundaries.add_rect(
             self.pane.as_ref(),
             color,
+            self.border_style(pane_is_floating),
             pane_is_on_top_of_stack,
             pane_is_on_bottom_of_stack,
             self.pane_is_stacked_under,
+            self.stacked_render_override
+                .unwrap_or_else(|| self.pane.current_geom().is_stacked()),
         );
     }
     fn frame_color(
@@ -544,8 +629,8 @@ impl<'a> PaneContentsAndUi<'a> {
                     if session_is_mirrored || !self.multiple_users_exist_in_session {
                         Some((self.style.colors.frame_selected.base, 3))
                     } else {
-                        let colors = client_id_to_colors(
-                            client_id,
+                        let colors = client_slot_to_colors(
+                            self.display_slot_of(client_id),
                             self.style.colors.multiplayer_user_colors,
                         );
                         colors.map(|colors| (colors.0, 3))
