@@ -82,6 +82,33 @@ fn wait_for_default_status_bar(zellij: &TestSession) -> GridSnapshot {
 }
 
 #[test]
+fn super_number_switches_tabs_without_entering_tab_mode() {
+    let mut zellij = start_zellij();
+    let first_tab = claim_first_terminal_and_wait_for_prompt(&zellij);
+    first_tab.output(b"first-tab-content");
+
+    zellij.send_stdin(&keys::ctrl('t'));
+    zellij.send_stdin(&keys::key('n'));
+    let second_tab = zellij.expect_pty_spawn();
+    second_tab.output(b"second-tab-content");
+    zellij.wait_until("second tab is visible", |grid_snapshot| {
+        grid_snapshot.contains("second-tab-content")
+    });
+
+    // Kitty encodes Super as modifier 9, with ASCII code points for the digits.
+    zellij.send_stdin(b"\x1b[49;9u");
+    zellij.wait_until("Super+1 switched to the first tab", |grid_snapshot| {
+        grid_snapshot.contains("first-tab-content")
+    });
+    zellij.send_stdin(b"\x1b[50;9u");
+    zellij.wait_until("Super+2 switched back to the second tab", |grid_snapshot| {
+        grid_snapshot.contains("second-tab-content")
+    });
+
+    zellij.quit();
+}
+
+#[test]
 fn switching_keybind_presets_updates_the_status_bar_without_a_new_tab() {
     let mut zellij = start_zellij();
     claim_first_terminal_and_wait_for_prompt(&zellij);
