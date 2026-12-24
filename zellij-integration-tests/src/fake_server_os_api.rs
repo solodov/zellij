@@ -235,12 +235,13 @@ impl ServerOsApi for FakeServerOsApi {
         terminal_id: u32,
         run_command: RunCommand,
         quit_cb: Box<dyn Fn(PaneId, Option<i32>, RunCommand) + Send>,
-        _pane_env: &PaneEnv,
+        pane_env: &PaneEnv,
     ) -> Result<(Box<dyn AsyncReader>, Option<u32>)> {
         let fake_async_reader = self.shared_ptys.rerun(
             terminal_id,
             Some(TerminalAction::RunCommand(run_command)),
             quit_cb,
+            pane_env.clone(),
         );
         Ok((fake_async_reader, Some(FAKE_PID_BASE + terminal_id)))
     }

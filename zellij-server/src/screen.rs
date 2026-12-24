@@ -735,6 +735,7 @@ pub enum ScreenInstruction {
         Option<Vec<CommandOrPlugin>>, // initial_panes
         bool,                         // block_on_first_terminal
         bool,                         // should_change_focus_to_new_tab
+        bool,                         // restored from the session layout cache
         NewTabPlacement,              // placement
         (ClientId, bool),             // bool -> is_web_client
         Option<NotificationEnd>,      // completion signal
@@ -6574,8 +6575,9 @@ impl Screen {
             None,
             (None, None),
             None,
-            false,
+            false, // block_on_first_terminal
             true,
+            false, // restored
             NewTabPlacement::AfterTabId(insert_after_tab_id),
             (client_id, is_web_client),
             None,
@@ -9828,6 +9830,7 @@ impl Screen {
                 None,  // initial_panes
                 false, // block_on_first_terminal
                 should_change_focus_to_new_tab,
+                false, // restored
                 (client_id, is_web_client),
                 None,
             ))?;
@@ -9919,6 +9922,7 @@ impl Screen {
             None,  // initial_panes
             false, // block_on_first_terminal
             should_change_focus_to_new_tab,
+            false, // restored
             (client_id, is_web_client),
             None,
         ))?;
@@ -13963,6 +13967,7 @@ pub(crate) fn screen_thread_main(
                 initial_panes,
                 block_on_first_terminal,
                 should_change_focus_to_new_tab,
+                restored,
                 placement,
                 (client_id, is_web_client),
                 completion_tx,
@@ -14003,6 +14008,7 @@ pub(crate) fn screen_thread_main(
                         initial_panes,
                         block_on_first_terminal,
                         should_change_focus_to_new_tab,
+                        restored,
                         (client_id, is_web_client),
                         completion_tx,
                     ))?;
@@ -14225,6 +14231,7 @@ pub(crate) fn screen_thread_main(
                                     None,  // initial_panes
                                     false, // block_on_first_terminal
                                     should_change_focus_to_new_tab,
+                                    false, // restored
                                     (client_id, is_web_client),
                                     completion_tx,
                                 ))?;

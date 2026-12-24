@@ -117,6 +117,7 @@ NewTab(
     None,
     false,
     true,
+    false,
     (
         10,
         false,

@@ -4330,6 +4330,7 @@ pub fn start_server_impl(
                             initial_panes,
                             false, // block_on_first_terminal
                             should_focus_tab,
+                            is_resumed_session,
                             NewTabPlacement::Append,
                             (client_id, is_web_client),
                             None,

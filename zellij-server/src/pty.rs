@@ -47,12 +47,19 @@ pub type TabIndex = u32;
 
 const ORIGIN_PANE_ID_ENV_VAR: &str = "ZELLIJ_ORIGIN_PANE_ID";
 const PANE_ID_ENV_VAR: &str = "ZELLIJ_PANE_ID";
+const PANE_RESURRECTED_ENV_VAR: &str = "ZELLIJ_PANE_RESURRECTED";
 
-fn pane_env_with_origin(pane_env: &PaneEnv, origin_pane_id: Option<PaneId>) -> PaneEnv {
+/// Builds the environment overrides for one spawn, including its Zellij-provided markers.
+fn pane_spawn_env(pane_env: &PaneEnv, origin_pane_id: Option<PaneId>, resurrected: bool) -> PaneEnv {
     let mut pane_env = pane_env.clone();
     pane_env.insert(
         ORIGIN_PANE_ID_ENV_VAR.to_owned(),
         origin_pane_id.map(|id| id.to_string()),
+    );
+    // A nested Zellij server can inherit this marker from the shell that starts it.
+    pane_env.insert(
+        PANE_RESURRECTED_ENV_VAR.to_owned(),
+        resurrected.then(|| "1".to_owned()),
     );
     pane_env
 }
@@ -99,6 +106,7 @@ pub enum PtyInstruction {
         Option<Vec<CommandOrPlugin>>,        // initial_panes
         bool,                                // block_on_first_terminal
         bool,                                // should change focus to new tab
+        bool,                                // restored from the session layout cache
         (ClientId, bool),                    // bool -> is_web_client
         Option<NotificationEnd>,             // completion signal
     ), // the String is the tab name
@@ -272,6 +280,7 @@ pub(crate) struct Pty {
     terminals_with_prompt_markers: HashSet<u32>,
     terminals_with_shell_cwd: HashSet<u32>,
     resurrect_commands: HashMap<u32, ResurrectCommand>,
+    pending_restored_panes: HashSet<u32>,
     session_id: Option<String>,
 }
 
@@ -573,6 +582,7 @@ pub(crate) fn pty_thread_main(mut pty: Pty, layout: Box<Layout>, session_id: Str
                 initial_panes,
                 block_on_first_terminal,
                 should_change_focus_to_new_tab,
+                restored,
                 client_id_and_is_web_client,
                 completion_tx,
             ) => {
@@ -597,6 +607,7 @@ pub(crate) fn pty_thread_main(mut pty: Pty, layout: Box<Layout>, session_id: Str
                     tab_index,
                     block_on_first_terminal,
                     should_change_focus_to_new_tab,
+                    restored,
                     client_id_and_is_web_client,
                     completion_tx,
                 )
@@ -1096,6 +1107,7 @@ impl Pty {
             terminals_with_prompt_markers: HashSet::new(),
             terminals_with_shell_cwd: HashSet::new(),
             resurrect_commands: HashMap::new(),
+            pending_restored_panes: HashSet::new(),
             session_id: None,
         }
     }
@@ -1177,7 +1189,7 @@ impl Pty {
             (Some(cwd), _) => Some(cwd),
             (None, base_cwd) => base_cwd,
         };
-        let mut env = pane_env_with_origin(&self.pane_env, origin_pane_id);
+        let mut env = pane_spawn_env(&self.pane_env, origin_pane_id, false);
         let pane_id = match origin_pane_id {
             Some(PaneId::Terminal(terminal_id)) => Some(terminal_id.to_string()),
             _ => None,
@@ -1352,7 +1364,7 @@ impl Pty {
                 }
             }
         });
-        let pane_env = pane_env_with_origin(&self.pane_env, origin_pane_id);
+        let pane_env = pane_spawn_env(&self.pane_env, origin_pane_id, false);
         let spawn_result = self
             .bus
             .os_input
@@ -1414,6 +1426,7 @@ impl Pty {
         let starts_held = false;
         Ok((terminal_id, starts_held))
     }
+    /// Creates the layout's terminals. Held panes from a restored tab are marked for their first spawn.
     pub fn spawn_terminals_for_layout(
         &mut self,
         cwd: Option<PathBuf>,
@@ -1425,6 +1438,7 @@ impl Pty {
         tab_index: usize,
         block_on_first_terminal: bool,
         should_change_focus_to_new_tab: bool,
+        restored: bool,
         client_id_and_is_web_client: (ClientId, bool),
         completion_tx: Option<NotificationEnd>,
     ) -> Result<()> {
@@ -1543,6 +1557,16 @@ impl Pty {
                 }
             })
             .collect();
+
+        if restored {
+            // Only the restored prompt qualifies, not live shells or a fresh start_suspended pane.
+            self.pending_restored_panes.extend(
+                new_tab_pane_ids
+                    .iter()
+                    .chain(&new_tab_floating_pane_ids)
+                    .filter_map(|(id, held_command)| held_command.as_ref().map(|_| *id)),
+            );
+        }
 
         // Track the first terminal_id if blocking is requested
         let first_initial_pane_terminal_id = if block_on_first_terminal && !new_pane_pids.is_empty()
@@ -1943,7 +1967,7 @@ impl Pty {
                             cmd,
                             quit_cb,
                             self.default_editor.clone(),
-                            &pane_env_with_origin(&self.pane_env, None),
+                            &pane_spawn_env(&self.pane_env, None, false),
                         )
                         .with_context(err_context)
                     {
@@ -1983,7 +2007,7 @@ impl Pty {
                         shell,
                         quit_cb,
                         self.default_editor.clone(),
-                        &pane_env_with_origin(&self.pane_env, None),
+                        &pane_spawn_env(&self.pane_env, None, false),
                     )
                     .with_context(err_context)
                 {
@@ -2018,7 +2042,7 @@ impl Pty {
                         )),
                         quit_cb,
                         self.default_editor.clone(),
-                        &pane_env_with_origin(&self.pane_env, None),
+                        &pane_spawn_env(&self.pane_env, None, false),
                     )
                     .with_context(err_context)
                 {
@@ -2049,7 +2073,7 @@ impl Pty {
                         default_shell.clone(),
                         quit_cb,
                         self.default_editor.clone(),
-                        &pane_env_with_origin(&self.pane_env, None),
+                        &pane_spawn_env(&self.pane_env, None, false),
                     )
                     .with_context(err_context)
                 {
@@ -2096,6 +2120,7 @@ impl Pty {
                 self.terminal_foreground_cmds.remove(&id);
                 self.terminals_with_shell_cwd.remove(&id);
                 self.resurrect_commands.remove(&id);
+                self.pending_restored_panes.remove(&id);
                 self.origin_pane_ids.remove(&id);
                 self.bus
                     .os_input
@@ -2153,6 +2178,7 @@ impl Pty {
     }
 
     /// Re-run a terminal command and optionally queue input for the new process startup.
+    /// Starts a process in an existing terminal, consuming its restore marker on a successful spawn.
     pub fn rerun_command_in_pane(
         &mut self,
         pane_id: PaneId,
@@ -2205,8 +2231,11 @@ impl Pty {
                         }
                     }
                 });
-                let pane_env =
-                    pane_env_with_origin(&self.pane_env, self.origin_pane_ids.get(&id).copied());
+                let pane_env = pane_spawn_env(
+                    &self.pane_env,
+                    self.origin_pane_ids.get(&id).copied(),
+                    self.pending_restored_panes.contains(&id),
+                );
                 let (reader, child_pid): (Box<dyn AsyncReader>, Option<u32>) = self
                     .bus
                     .os_input
@@ -2216,6 +2245,7 @@ impl Pty {
                         os_input.re_run_command_in_terminal(id, run_command, quit_cb, &pane_env)
                     })
                     .with_context(err_context)?;
+                self.pending_restored_panes.remove(&id);
                 let activity_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let write_after_initial_output_settles = write_after_initial_output_settles.map(
                     |(bytes, completion_tx)| PtyWriteInstruction::Write(bytes, id, completion_tx),

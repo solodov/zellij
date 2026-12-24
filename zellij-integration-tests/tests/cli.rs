@@ -64,6 +64,7 @@ fn send_command_through_the_cli() {
     zellij.wait_until("command running", |grid_snapshot| {
         !grid_snapshot.contains("<Ctrl-c>")
     });
+    assert_eq!(command_terminal.env_var("ZELLIJ_PANE_RESURRECTED"), None);
     command_terminal.output(b"foo\r\n");
     zellij.wait_until("shell-fed command printed foo", |grid_snapshot| {
         grid_snapshot.contains("foo") && !grid_snapshot.contains("EXIT CODE")

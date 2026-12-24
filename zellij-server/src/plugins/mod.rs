@@ -111,6 +111,7 @@ pub enum PluginInstruction {
         Option<Vec<CommandOrPlugin>>, // initial_panes
         bool,                         // block_on_first_terminal
         bool,                         // should change focus to new tab
+        bool,                         // restored from the session layout cache
         (ClientId, bool),             // bool -> is_web_client
         Option<NotificationEnd>,      // completion signal
     ),
@@ -754,6 +755,7 @@ pub(crate) fn plugin_thread_main(
                 initial_panes,
                 block_on_first_terminal,
                 should_change_focus_to_new_tab,
+                restored,
                 (client_id, is_web_client),
                 completion_tx,
             ) => {
@@ -861,6 +863,7 @@ pub(crate) fn plugin_thread_main(
                     initial_panes,
                     block_on_first_terminal,
                     should_change_focus_to_new_tab,
+                    restored,
                     (client_id, is_web_client),
                     completion_tx,
                 )));

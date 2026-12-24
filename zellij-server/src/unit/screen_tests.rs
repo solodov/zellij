@@ -524,6 +524,7 @@ impl MockScreen {
             None,                         // initial_panes
             false,
             should_change_focus_to_new_tab,
+            false, // restored
             NewTabPlacement::Append,
             (self.main_client_id, false),
             None,
@@ -658,6 +659,7 @@ impl MockScreen {
             None,                         // initial_panes
             false,
             should_change_focus_to_new_tab,
+            false, // restored
             NewTabPlacement::Append,
             (self.main_client_id, false),
             None,
@@ -698,6 +700,7 @@ impl MockScreen {
             None,                         // initial_panes
             false,
             should_change_focus_to_new_tab,
+            false, // restored
             NewTabPlacement::Append,
             (self.main_client_id, false),
             None,
@@ -747,6 +750,7 @@ impl MockScreen {
             None,                         // initial_panes
             false,
             should_change_focus_to_new_tab,
+            false, // restored
             NewTabPlacement::Append,
             (self.main_client_id, false),
             None,
@@ -1295,7 +1299,7 @@ fn ctrl_right_click_acme_tab_square_requests_new_tab_after_clicked_tab() {
         .handle_acme_tab_bar_mouse_event(&event, client_id)
         .unwrap());
     match screen_receiver.try_recv().unwrap().0 {
-        ScreenInstruction::NewTab(_, _, _, _, _, _, _, _, _, placement, _, _) => {
+        ScreenInstruction::NewTab(_, _, _, _, _, _, _, _, _, _, placement, _, _) => {
             assert_eq!(placement, NewTabPlacement::AfterTabId(clicked_tab_id));
         },
         instruction => panic!("expected NewTab instruction, got {instruction:?}"),
@@ -14199,6 +14203,7 @@ pub fn switching_tabs_syncs_scroll_mode() {
         None,
         false,
         true,
+        false, // restored
         NewTabPlacement::Append,
         (client_id, false),
         None,
@@ -17445,6 +17450,7 @@ pub fn apply_layout_reports_a_pane_that_exists() {
                 None,
                 false,
                 false,
+                false, // restored
                 NewTabPlacement::Append,
                 (1, false),
                 None,

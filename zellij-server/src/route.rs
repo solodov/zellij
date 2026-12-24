@@ -1412,6 +1412,7 @@ fn route_action_with_origin(
                     initial_panes,
                     block_on_first_terminal,
                     should_change_focus_to_new_tab,
+                    false, // restored
                     NewTabPlacement::Append,
                     (client_id, is_web_client),
                     Some(completion_tx),

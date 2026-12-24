@@ -96,6 +96,46 @@ fn quitting_session_saves_final_resurrection_state_without_waiting_for_interval(
 }
 
 #[test]
+fn running_a_saved_command_marks_the_shell_spawn() {
+    let mut zellij = TestRunner::new(TERMINAL_SIZE)
+        .with_config("session_serialization true")
+        .with_layout(LayoutInfo::Stringified(
+            r#"layout { pane command="restored-command"; }"#.to_owned(),
+        ))
+        .start();
+    let original = zellij.expect_pty_spawn();
+    assert_eq!(original.env_var("ZELLIJ_PANE_RESURRECTED"), None);
+    original.output(b"COMMAND_STARTED\r\n");
+    zellij.wait_until("the original command started", |grid| {
+        grid.contains("COMMAND_STARTED")
+    });
+    zellij.quit();
+
+    zellij.resurrect(TERMINAL_SIZE);
+    let restored = zellij.expect_pty_spawn();
+    zellij.wait_until("the restored command is waiting to run", |grid| {
+        grid.contains("Waiting to run: restored-command")
+    });
+    assert!(restored.terminal_action().is_none());
+
+    zellij.send_stdin(&keys::ENTER);
+    zellij.wait_until("the restored shell started", |grid| {
+        restored.terminal_action().is_some() && !grid.contains("Waiting to run:")
+    });
+    assert_eq!(restored.env_var("ZELLIJ_PANE_RESURRECTED").as_deref(), Some("1"));
+    restored.output(PROMPT);
+    restored.wait_for_stdin("the saved command was sent to the shell", |stdin| {
+        stdin.ends_with(b"restored-command\n")
+    });
+
+    zellij.send_stdin(&keys::ctrl('p'));
+    zellij.send_stdin(&keys::key('n'));
+    let new_pane = zellij.expect_pty_spawn();
+    assert_eq!(new_pane.env_var("ZELLIJ_PANE_RESURRECTED"), None);
+    zellij.quit();
+}
+
+#[test]
 fn quitting_saves_floating_titles_independently_of_the_viewport() {
     let layout = r#"
         layout {
@@ -148,6 +188,7 @@ fn quitting_saves_floating_titles_independently_of_the_viewport() {
                 && !grid.contains("Waiting to run:")
                 && grid.contains("PRIVATE FLOATING OUTPUT") == serialize_viewport
         });
+        assert_eq!(floating.env_var("ZELLIJ_PANE_RESURRECTED").as_deref(), Some("1"));
         floating.output(b"\x1b]2;new floating title\x07");
         zellij.wait_until("live title replaced saved floating title", |grid| {
             grid.contains("new floating title") && !grid.contains("floating project")

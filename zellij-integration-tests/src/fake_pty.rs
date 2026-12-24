@@ -149,6 +149,7 @@ impl SharedPtys {
         terminal_id: u32,
         terminal_action: Option<TerminalAction>,
         quit_cb: QuitCb,
+        pane_env: PaneEnv,
     ) -> Box<dyn AsyncReader> {
         let (output_tx, output_rx) = tokio::sync::mpsc::unbounded_channel();
         self.mutate(|fake_pty_registry| {
@@ -157,6 +158,7 @@ impl SharedPtys {
                 .get_mut(&terminal_id)
                 .expect("re-run for unknown terminal id");
             fake_pty_state.terminal_action = terminal_action;
+            fake_pty_state.pane_env = pane_env;
             fake_pty_state.output_tx = Some(output_tx);
             fake_pty_state.quit_cb = Some(quit_cb);
             fake_pty_state.exited = false;
