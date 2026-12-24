@@ -1095,6 +1095,15 @@ impl TestSession {
     }
 
     pub fn resurrect(&mut self, size: Size) {
+        self.resurrect_session(size, false);
+    }
+
+    /// Resurrects the session with the saved commands running immediately.
+    pub fn resurrect_with_commands(&mut self, size: Size) {
+        self.resurrect_session(size, true);
+    }
+
+    fn resurrect_session(&mut self, size: Size, force_run_commands: bool) {
         // The session-info cache is keyed by session id, not the display name.
         // register_session reuses this id when resurrecting, so the resurrected
         // server writes back to the same folder.
@@ -1124,7 +1133,12 @@ impl TestSession {
             cli_args,
             self.config.clone(),
             self.config_options.clone(),
-            ClientInfo::Resurrect(self.session_name.clone(), layout_path, false, None),
+            ClientInfo::Resurrect(
+                self.session_name.clone(),
+                layout_path,
+                force_run_commands,
+                None,
+            ),
         );
         self.fake_server_os_api = fake_server_os_api;
         self.server_thread = server_thread;

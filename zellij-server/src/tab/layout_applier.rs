@@ -11,7 +11,7 @@ use crate::{
     panes::kitty_graphics::KittyImageStore,
     panes::sixel::SixelImageStore,
     panes::{FloatingPanes, TiledPanes},
-    panes::{LinkHandler, PaneId, PluginPane, TerminalPane},
+    panes::{InitialContentsMode, LinkHandler, PaneId, PluginPane, TerminalPane},
     plugins::PluginInstruction,
     pty::PtyInstruction,
     thread_bus::ThreadSenders,
@@ -50,6 +50,7 @@ pub struct LayoutApplier<'a> {
     osc8_hyperlinks: bool,
     explicitly_disable_kitty_keyboard_protocol: bool,
     grapheme_clusters: bool,
+    restored_layout: bool,
     blocking_terminal: Option<(u32, NotificationEnd)>,
 }
 
@@ -113,11 +114,17 @@ impl<'a> LayoutApplier<'a> {
             osc8_hyperlinks,
             explicitly_disable_kitty_keyboard_protocol,
             grapheme_clusters: false,
+            restored_layout: false,
             blocking_terminal,
         }
     }
     pub fn with_grapheme_clusters(mut self, grapheme_clusters: bool) -> Self {
         self.grapheme_clusters = grapheme_clusters;
+        self
+    }
+    /// Applies saved-session replay rules without changing how ordinary layouts load contents.
+    pub fn with_restored_layout(mut self, restored: bool) -> Self {
+        self.restored_layout = restored;
         self
     }
     pub fn apply_layout(
@@ -720,7 +727,11 @@ impl<'a> LayoutApplier<'a> {
         )
         .with_grapheme_clusters(self.grapheme_clusters);
         if let Some(pane_initial_contents) = &floating_pane_layout.pane_initial_contents {
-            new_pane.restore_initial_contents(pane_initial_contents, hold_for_command.is_some());
+            let mode = self.initial_contents_mode(
+                floating_pane_layout.run.as_ref(),
+                hold_for_command.is_some(),
+            );
+            new_pane.restore_initial_contents(pane_initial_contents, mode);
         }
         if floating_pane_layout.borderless.unwrap_or(false) {
             new_pane.set_borderless(true);
@@ -807,7 +818,8 @@ impl<'a> LayoutApplier<'a> {
         )
         .with_grapheme_clusters(self.grapheme_clusters);
         if let Some(pane_initial_contents) = &layout.pane_initial_contents {
-            new_pane.restore_initial_contents(pane_initial_contents, hold_for_command.is_some());
+            let mode = self.initial_contents_mode(layout.run.as_ref(), hold_for_command.is_some());
+            new_pane.restore_initial_contents(pane_initial_contents, mode);
         }
         new_pane.set_borderless(layout.borderless.unwrap_or(false));
         new_pane.set_border_style_override(layout.border_style.unwrap_or_default());
@@ -830,6 +842,18 @@ impl<'a> LayoutApplier<'a> {
             .add_pane_with_existing_geom(PaneId::Terminal(pid), Box::new(new_pane));
         Ok(())
     }
+    /// Saved commands and editors redraw on launch; ordinary shell panes still get their history.
+    fn initial_contents_mode(&self, run: Option<&Run>, held: bool) -> InitialContentsMode {
+        let restored_command =
+            self.restored_layout && matches!(run, Some(Run::Command(_) | Run::EditFile(..)));
+        match (restored_command, held) {
+            (true, true) => InitialContentsMode::ReplayOnShell,
+            (true, false) => InitialContentsMode::TitleOnly,
+            (false, true) => InitialContentsMode::ReplayOnStartup,
+            (false, false) => InitialContentsMode::ReplayImmediately,
+        }
+    }
+
     fn place_running_pane_in_exact_match_location(
         &mut self,
         run_instruction: &Option<Run>,

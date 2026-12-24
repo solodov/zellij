@@ -128,6 +128,20 @@ impl std::fmt::Display for PaneId {
 
 type IsFirstRun = bool;
 
+/// Controls which parts of a layout's initial terminal contents can be replayed.
+#[derive(Clone, Copy)]
+pub(crate) enum InitialContentsMode {
+    ReplayImmediately,
+    ReplayOnStartup,
+    ReplayOnShell,
+    TitleOnly,
+}
+
+struct DeferredContents {
+    text: String,
+    replay_on_command_start: bool,
+}
+
 // FIXME: This should hold an os_api handle so that terminal panes can set their own size via FD in
 // their `reflow_lines()` method. Drop a Box<dyn ServerOsApi> in here somewhere.
 #[allow(clippy::too_many_arguments)]
@@ -156,8 +170,8 @@ pub struct TerminalPane {
     // possible user instruction to be re-run, or that the command has not yet been run
     banner: Option<String>, // a banner to be rendered inside this TerminalPane, used for panes
     // held on startup and can possibly be used to display some errors
-    // Keep the saved contents separate from the startup banner until the first command starts.
-    initial_contents: Option<String>,
+    // Keep pending output separate from the startup banner so it can be recovered on demand.
+    initial_contents: Option<DeferredContents>,
     pane_frame_color_override: Option<(PaletteColor, Option<String>)>,
     has_bell_notification: bool,
     attention_marker: Option<crate::attention::FrameMarker>,
@@ -1478,8 +1492,8 @@ impl Pane for TerminalPane {
     ) -> Option<String> {
         let contents = if serialize_pane_viewport {
             self.initial_contents
-                .as_deref()
-                .map(|contents| contents_without_initial_title(contents).to_owned())
+                .as_ref()
+                .map(|contents| contents_without_initial_title(&contents.text).to_owned())
                 .or_else(|| self.grid.serialize(scrollback_lines_to_serialize))
                 .unwrap_or_default()
         } else {
@@ -1841,14 +1855,33 @@ impl TerminalPane {
             program_status: ProgramStatus::default(),
         }
     }
-    /// Loads saved title/output, retaining it through the startup banner only for held panes.
-    pub fn restore_initial_contents(&mut self, contents: &str, hold_for_command: bool) {
+    /// Loads the initial title and either replays, defers, or discards the output.
+    pub(crate) fn restore_initial_contents(&mut self, contents: &str, mode: InitialContentsMode) {
+        use InitialContentsMode::*;
+
+        match mode {
+            ReplayImmediately | ReplayOnStartup => self.replay_initial_contents(contents),
+            ReplayOnShell | TitleOnly => {
+                // Only feed the saved title to the emulator. The old output can change terminal
+                // modes as well as draw stale content before the new process starts.
+                let title_len = contents.len() - contents_without_initial_title(contents).len();
+                if title_len > 0 {
+                    self.handle_pty_bytes(contents.as_bytes()[..title_len].to_vec());
+                }
+            },
+        }
+        if matches!(mode, ReplayOnStartup | ReplayOnShell) {
+            self.initial_contents = Some(DeferredContents {
+                text: contents.to_owned(),
+                replay_on_command_start: matches!(mode, ReplayOnStartup),
+            });
+        }
+    }
+
+    fn replay_initial_contents(&mut self, contents: &str) {
         self.handle_pty_bytes(contents.as_bytes().into());
         if !contents_without_initial_title(contents).is_empty() {
             self.handle_pty_bytes(b"\n\r".to_vec());
-        }
-        if hold_for_command {
-            self.initial_contents = Some(contents.to_owned());
         }
     }
     pub fn get_x(&self) -> usize {
@@ -1941,12 +1974,21 @@ impl TerminalPane {
         self.banner = Some(banner.clone());
         self.handle_pty_bytes(banner.as_bytes().to_vec());
     }
-    /// Resets for a new process without losing saved output or retaining the startup banner.
+    /// Starts a saved command clean, while honoring initial contents in ordinary layouts.
     fn reset_for_command(&mut self) {
+        let contents = self
+            .initial_contents
+            .take()
+            .filter(|contents| contents.replay_on_command_start);
+        self.reset_for_process(contents);
+    }
+
+    /// Clears the startup banner and terminal state, then restores any requested history.
+    fn reset_for_process(&mut self, contents: Option<DeferredContents>) {
         self.grid.reset_terminal_state();
         self.banner = None;
-        if let Some(contents) = self.initial_contents.take() {
-            self.restore_initial_contents(&contents, false);
+        if let Some(contents) = contents {
+            self.replay_initial_contents(&contents.text);
         }
         self.set_should_render(true);
     }
@@ -2070,7 +2112,8 @@ impl TerminalPane {
         self.is_held.take().map(|(_, _, run_command)| {
             // Drop to shell in the same working directory as the command was run
             let working_dir = run_command.cwd.clone();
-            self.reset_for_command();
+            let contents = self.initial_contents.take();
+            self.reset_for_process(contents);
             AdjustedInput::DropToShellInThisPane { working_dir }
         })
     }
@@ -2129,7 +2172,6 @@ pub(crate) fn crop_and_pad_chunks(
     }
     cropped
 }
-
 
 /// Separates the saved OSC 2 title from output so title-only restores do not add a blank line.
 fn contents_without_initial_title(contents: &str) -> &str {

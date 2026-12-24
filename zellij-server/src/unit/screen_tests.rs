@@ -1266,6 +1266,7 @@ fn new_tab_after_tab_id_inserts_after_target() {
             Some("new".to_owned()),
             Some(client_id),
             NewTabPlacement::AfterTabId(original_order[1]),
+            false,
         )
         .unwrap();
 

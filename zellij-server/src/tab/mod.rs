@@ -533,6 +533,7 @@ pub(crate) struct Tab {
     // y_position,
     // cursor_shape_csi)
     is_pending: bool, // a pending tab is one that is still being loaded or otherwise waiting
+    initial_layout_restored: bool,
     pending_instructions: Vec<BufferedTabInstruction>, // instructions that came while the tab was
     // pending and need to be re-applied
     swap_layouts: SwapLayouts,
@@ -1474,6 +1475,7 @@ impl Tab {
             pids_waiting_resize: HashSet::new(),
             cursor_positions_and_shape: HashMap::new(),
             is_pending: true, // will be switched to false once the layout is applied
+            initial_layout_restored: false,
             pending_instructions: vec![],
             swap_layouts,
             default_shell,
@@ -2490,6 +2492,11 @@ impl Tab {
         Ok(())
     }
 
+    /// Records whether this tab's first layout is from a saved session, not a user layout.
+    pub fn set_initial_layout_restored(&mut self, restored: bool) {
+        self.initial_layout_restored = restored;
+    }
+
     pub fn apply_layout(
         &mut self,
         layout: TiledPaneLayout,
@@ -2500,6 +2507,7 @@ impl Tab {
         client_id: ClientId,
         blocking_terminal: Option<(u32, NotificationEnd)>,
     ) -> Result<()> {
+        let restored = std::mem::take(&mut self.initial_layout_restored);
         if layout.attention_muted.is_some() {
             self.initial_attention_muted = layout.attention_muted;
         }
@@ -2530,6 +2538,7 @@ impl Tab {
             blocking_terminal,
         )
         .with_grapheme_clusters(self.grapheme_clusters)
+        .with_restored_layout(restored)
         .apply_layout(
             layout,
             floating_panes_layout,

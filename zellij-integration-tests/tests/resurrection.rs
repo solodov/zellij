@@ -96,9 +96,9 @@ fn quitting_session_saves_final_resurrection_state_without_waiting_for_interval(
 }
 
 #[test]
-fn running_a_saved_command_marks_the_shell_spawn() {
+fn running_a_saved_command_starts_clean_and_marks_the_shell_spawn() {
     let mut zellij = TestRunner::new(TERMINAL_SIZE)
-        .with_config("session_serialization true")
+        .with_config("session_serialization true\nserialize_pane_viewport true\ndisable_session_metadata false")
         .with_layout(LayoutInfo::Stringified(
             r#"layout { pane command="restored-command"; }"#.to_owned(),
         ))
@@ -109,6 +109,8 @@ fn running_a_saved_command_marks_the_shell_spawn() {
     zellij.wait_until("the original command started", |grid| {
         grid.contains("COMMAND_STARTED")
     });
+    zellij.save_session();
+    zellij.wait_for_serialized_session();
     zellij.quit();
 
     zellij.resurrect(TERMINAL_SIZE);
@@ -122,11 +124,19 @@ fn running_a_saved_command_marks_the_shell_spawn() {
     zellij.wait_until("the restored shell started", |grid| {
         restored.terminal_action().is_some() && !grid.contains("Waiting to run:")
     });
-    assert_eq!(restored.env_var("ZELLIJ_PANE_RESURRECTED").as_deref(), Some("1"));
+    assert_eq!(
+        restored.env_var("ZELLIJ_PANE_RESURRECTED").as_deref(),
+        Some("1")
+    );
     restored.output(PROMPT);
     restored.wait_for_stdin("the saved command was sent to the shell", |stdin| {
         stdin.ends_with(b"restored-command\n")
     });
+    restored.output(b"FRESH_COMMAND_OUTPUT\r\n");
+    zellij.wait_until("fresh output after running the command", |grid| {
+        grid.contains("FRESH_COMMAND_OUTPUT")
+    });
+    assert!(!String::from_utf8_lossy(&zellij.raw_bytes()).contains("COMMAND_STARTED"));
 
     zellij.send_stdin(&keys::ctrl('p'));
     zellij.send_stdin(&keys::key('n'));
@@ -136,7 +146,52 @@ fn running_a_saved_command_marks_the_shell_spawn() {
 }
 
 #[test]
-fn quitting_saves_floating_titles_independently_of_the_viewport() {
+fn force_run_starts_commands_clean_but_preserves_plain_shell_history() {
+    let mut zellij = TestRunner::new(TERMINAL_SIZE)
+        .with_config("session_serialization true\nserialize_pane_viewport true\ndisable_session_metadata false")
+        .with_layout(LayoutInfo::Stringified(
+            r#"layout { pane; pane command="restored-command"; }"#.to_owned(),
+        ))
+        .start();
+    let is_saved_command = |action| match action {
+        Some(TerminalAction::RunCommand(command)) => {
+            command.command.as_os_str() == "restored-command"
+        },
+        _ => false,
+    };
+    for _ in 0..2 {
+        let pane = zellij.expect_pty_spawn();
+        if is_saved_command(pane.terminal_action()) {
+            pane.output(b"PREVIOUS_APP_OUTPUT\r\n\x1b]2;app workspace\x07");
+        } else {
+            pane.output(b"SAVED_SHELL_HISTORY\r\n");
+        }
+    }
+    zellij.wait_until("both panes drew output before shutdown", |grid| {
+        grid.contains("SAVED_SHELL_HISTORY") && grid.contains("PREVIOUS_APP_OUTPUT")
+    });
+    zellij.save_session();
+    zellij.wait_for_serialized_session();
+    zellij.quit();
+
+    zellij.resurrect_with_commands(TERMINAL_SIZE);
+    let panes = [zellij.expect_pty_spawn(), zellij.expect_pty_spawn()];
+    let command = panes
+        .iter()
+        .find(|pane| is_saved_command(pane.terminal_action()))
+        .expect("the saved command should be started without waiting for Enter");
+    command.output(b"FRESH_APP_OUTPUT\r\n");
+    zellij.wait_until("only the shell replays saved output", |grid| {
+        grid.contains("FRESH_APP_OUTPUT")
+            && grid.contains("SAVED_SHELL_HISTORY")
+            && grid.contains("app workspace")
+    });
+    assert!(!String::from_utf8_lossy(&zellij.raw_bytes()).contains("PREVIOUS_APP_OUTPUT"));
+    zellij.quit();
+}
+
+#[test]
+fn dropping_to_shell_restores_floating_titles_with_or_without_saved_output() {
     let layout = r#"
         layout {
             pane
@@ -148,7 +203,7 @@ fn quitting_saves_floating_titles_independently_of_the_viewport() {
     for serialize_viewport in [false, true] {
         let mut zellij = TestRunner::new(TERMINAL_SIZE)
             .with_config(&format!(
-                "session_serialization true\nserialization_interval 1000\nserialize_pane_viewport {serialize_viewport}"
+                "session_serialization true\nserialization_interval 1000\nserialize_pane_viewport {serialize_viewport}\ndisable_session_metadata false"
             ))
             .with_layout(LayoutInfo::Stringified(layout.to_owned()))
             .start();
@@ -169,6 +224,8 @@ fn quitting_saves_floating_titles_independently_of_the_viewport() {
         zellij.wait_until("floating title rendered before shutdown", |grid| {
             grid.contains("floating project") && grid.contains("PRIVATE FLOATING OUTPUT")
         });
+        zellij.save_session();
+        zellij.wait_for_serialized_session();
         zellij.quit();
 
         zellij.resurrect(TERMINAL_SIZE);
@@ -188,7 +245,10 @@ fn quitting_saves_floating_titles_independently_of_the_viewport() {
                 && !grid.contains("Waiting to run:")
                 && grid.contains("PRIVATE FLOATING OUTPUT") == serialize_viewport
         });
-        assert_eq!(floating.env_var("ZELLIJ_PANE_RESURRECTED").as_deref(), Some("1"));
+        assert_eq!(
+            floating.env_var("ZELLIJ_PANE_RESURRECTED").as_deref(),
+            Some("1")
+        );
         floating.output(b"\x1b]2;new floating title\x07");
         zellij.wait_until("live title replaced saved floating title", |grid| {
             grid.contains("new floating title") && !grid.contains("floating project")

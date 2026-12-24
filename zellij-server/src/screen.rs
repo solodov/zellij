@@ -7394,6 +7394,7 @@ impl Screen {
             tab_name,
             client_id,
             NewTabPlacement::Append,
+            false,
         )
     }
 
@@ -7405,6 +7406,7 @@ impl Screen {
         tab_name: Option<String>,
         client_id: Option<ClientId>,
         placement: NewTabPlacement,
+        restored: bool,
     ) -> Result<()> {
         let err_context = || format!("failed to create new tab for client {client_id:?}",);
 
@@ -7489,6 +7491,7 @@ impl Screen {
         tab.update_context_menu_enabled(self.context_menu_enabled);
         tab.update_grapheme_clusters(self.grapheme_clusters);
         tab.set_live_views(self.live_views.clone());
+        tab.set_initial_layout_restored(restored);
         self.tabs.insert(tab_id, tab);
         Ok(())
     }
@@ -13995,6 +13998,7 @@ pub(crate) fn screen_thread_main(
                     tab_name.clone(),
                     client_id_for_new_tab,
                     placement,
+                    restored,
                 )?;
                 screen
                     .bus
