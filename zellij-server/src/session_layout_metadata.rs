@@ -545,6 +545,10 @@ impl TabLayoutMetadata {
 impl Into<PaneLayoutManifest> for PaneLayoutMetadata {
     fn into(self) -> PaneLayoutManifest {
         PaneLayoutManifest {
+            terminal_id: match self.id {
+                PaneId::Terminal(id) => Some(id),
+                PaneId::Plugin(_) => None,
+            },
             geom: self.geom,
             stack_orientation: self.stack_orientation,
             run: self.run,

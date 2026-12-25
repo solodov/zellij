@@ -5807,6 +5807,14 @@ fn init_session(
         channels::unbounded();
     let to_background_jobs = SenderWithContext::new(to_background_jobs);
 
+    // IDs are only authoritative in the owning session's saved layout, never in a
+    // layout opened as a template or a snapshot used to create a different session.
+    let restore_terminal_ids = matches!(
+        &cli_assets.layout,
+        Some(LayoutInfo::File(path, _))
+            if Path::new(path) == zellij_utils::consts::session_layout_cache_file_name(&session_id)
+    );
+
     // Determine and initialize the data directory
     let data_dir = cli_assets.data_dir.unwrap_or_else(get_default_data_dir);
 
@@ -5844,7 +5852,7 @@ fn init_session(
         .name("pty".to_string())
         .spawn({
             let layout = layout.clone();
-            let pty = Pty::new(
+            let mut pty = Pty::new(
                 Bus::new(
                     vec![pty_receiver],
                     Some(&to_screen_bounded),
@@ -5860,6 +5868,9 @@ fn init_session(
                 config_options.post_command_discovery_hook.clone(),
                 applied_env.pane_env(),
             );
+            if restore_terminal_ids {
+                pty.restore_terminal_ids(&layout);
+            }
 
             let session_id = session_id.clone();
             move || pty_thread_main(pty, layout.clone(), session_id).fatal()

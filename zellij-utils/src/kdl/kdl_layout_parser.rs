@@ -88,6 +88,7 @@ impl<'a> KdlLayoutParser<'a> {
             || word == "swap_floating_layout"
             || word == "hide_floating_panes"
             || word == "contents_file"
+            || word == "terminal_id"
             || word == "border_style"
             || word == "border_top"
             || word == "border_right"
@@ -116,6 +117,7 @@ impl<'a> KdlLayoutParser<'a> {
             || property_name == "expanded"
             || property_name == "stack_orientation"
             || property_name == "exclude_from_sync"
+            || property_name == "terminal_id"
             || property_name == "contents_file"
             || property_name == "default_fg"
             || property_name == "default_bg"
@@ -176,6 +178,7 @@ impl<'a> KdlLayoutParser<'a> {
             || property_name == "width"
             || property_name == "height"
             || property_name == "pinned"
+            || property_name == "terminal_id"
             || property_name == "contents_file"
             || property_name == "default_fg"
             || property_name == "default_bg"
@@ -682,6 +685,7 @@ impl<'a> KdlLayoutParser<'a> {
             is_expanded_in_stack,
             stack_orientation,
             pane_initial_contents,
+            restored_terminal_id: Self::parse_optional_terminal_id(kdl_node, "terminal_id"),
             default_fg,
             default_bg,
             ..Default::default()
@@ -736,11 +740,17 @@ impl<'a> KdlLayoutParser<'a> {
             borderless,
             border_style,
             pane_initial_contents,
+            restored_terminal_id: Self::parse_optional_terminal_id(kdl_node, "terminal_id"),
             default_fg,
             default_bg,
             ..Default::default()
         })
     }
+    /// Treats missing or out-of-range snapshot IDs as absent so older layouts still load.
+    fn parse_optional_terminal_id(node: &KdlNode, key: &str) -> Option<u32> {
+        kdl_get_int_property_or_child_value!(node, key).and_then(|id| u32::try_from(id).ok())
+    }
+
     fn insert_children_to_pane_template(
         &self,
         kdl_node: &KdlNode,
@@ -2753,6 +2763,7 @@ impl<'a> KdlLayoutParser<'a> {
         layout.session_attention_muted =
             kdl_get_bool_property_or_child_value!(layout_node, "session_attention_muted")
                 .unwrap_or(false);
+        layout.next_terminal_id = Self::parse_optional_terminal_id(layout_node, "next_terminal_id");
         Ok(layout)
     }
 }

@@ -5616,6 +5616,7 @@ impl TryFrom<crate::client_server_contract::client_server_contract::TiledPaneLay
             is_expanded_in_stack: layout.is_expanded_in_stack,
             exclude_from_sync: layout.exclude_from_sync,
             run_instructions_to_ignore: vec![], // not represented in protobuf
+            restored_terminal_id: None, // only read from a local resurrection layout
             hide_floating_panes: layout.hide_floating_panes,
             pane_initial_contents: layout.pane_initial_contents,
             default_fg: layout.default_fg,
@@ -5656,6 +5657,7 @@ impl TryFrom<crate::client_server_contract::client_server_contract::FloatingPane
             run,
             focus: layout.focus,
             already_running: layout.already_running,
+            restored_terminal_id: None, // only read from a local resurrection layout
             pane_initial_contents: layout.pane_initial_contents,
             logical_position: layout.logical_position.map(|p| p as usize),
             borderless: layout.borderless,

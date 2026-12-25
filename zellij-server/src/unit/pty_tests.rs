@@ -62,6 +62,7 @@ impl ServerOsApi for MockOsApi {
         _: Box<dyn Fn(PaneId, Option<i32>, RunCommand) + Send>,
         _: Option<PathBuf>,
         _pane_env: &crate::os_input_output::PaneEnv,
+        _restored_terminal_id: Option<u32>,
     ) -> anyhow::Result<(u32, Box<dyn AsyncReader>, Option<u32>)> {
         unimplemented!()
     }

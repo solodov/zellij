@@ -152,7 +152,7 @@ fn spawn_and_read_output() {
         Box::new(|_pane_id, _exit_status, _run_command| {});
 
     let (_terminal_id, mut reader, _child_pid) = server
-        .spawn_terminal(action, quit_cb, None, &Default::default())
+        .spawn_terminal(action, quit_cb, None, &Default::default(), None)
         .expect("spawn_terminal should succeed");
 
     // Read output from the spawned terminal
@@ -231,6 +231,7 @@ fn an_interactive_shell_in_a_pane_waits_for_input() {
             quit_cb,
             None,
             &Default::default(),
+            None,
         )
         .expect("spawn_terminal should succeed");
 
@@ -291,6 +292,7 @@ fn tcgetpgrp_returns_foreground_group() {
             quit_cb,
             None,
             &Default::default(),
+            None,
         )
         .expect("spawn_terminal should succeed");
 
@@ -372,7 +374,7 @@ fn client_buffer_reports_disconnect_when_receiver_is_gone() {
 
 #[cfg(unix)]
 #[test]
-fn the_pane_environment_is_added_to_and_removed_from_the_child_environment() {
+fn a_restored_terminal_uses_its_saved_id_and_pane_environment() {
     use crate::os_input_output::PaneEnv;
     use crate::panes::PaneId;
     use zellij_utils::input::command::TerminalAction;
@@ -382,7 +384,7 @@ fn the_pane_environment_is_added_to_and_removed_from_the_child_environment() {
         command: PathBuf::from("sh"),
         args: vec![
             "-c".to_string(),
-            "echo \"start:${ZELLIJ_PANE_ENV_TEST}:${HOME-unset}:end\"".to_string(),
+            "echo \"start:${ZELLIJ_PANE_ID}:${ZELLIJ_PANE_ENV_TEST}:${HOME-unset}:end\"".to_string(),
         ],
         ..Default::default()
     };
@@ -393,10 +395,11 @@ fn the_pane_environment_is_added_to_and_removed_from_the_child_environment() {
     );
     pane_env.insert("HOME".to_owned(), None);
     let quit_cb: Box<dyn Fn(PaneId, Option<i32>, RunCommand) + Send> = Box::new(|_, _, _| {});
-    let (_terminal_id, mut reader, _child_pid) = server
-        .spawn_terminal(TerminalAction::RunCommand(cmd), quit_cb, None, &pane_env)
+    let (terminal_id, mut reader, _child_pid) = server
+        .spawn_terminal(TerminalAction::RunCommand(cmd), quit_cb, None, &pane_env, Some(17))
         .expect("spawn_terminal should succeed");
-    let expected = "start:from the config:unset:end";
+    assert_eq!(terminal_id, 17);
+    let expected = "start:17:from the config:unset:end";
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -423,6 +426,17 @@ fn the_pane_environment_is_added_to_and_removed_from_the_child_environment() {
     });
     assert!(output.contains(expected), "got: '{}'", output);
     assert!(std::env::var("ZELLIJ_PANE_ENV_TEST").is_err());
+}
+
+#[test]
+fn restored_reservations_preserve_the_allocation_watermark() {
+    let server = make_server();
+    server.advance_terminal_id_watermark(10);
+    assert_eq!(server.reserve_terminal_id(Some(3)).unwrap(), 3);
+    assert!(server.reserve_terminal_id(Some(3)).is_err());
+    assert_eq!(server.reserve_terminal_id(None).unwrap(), 10);
+    server.clear_terminal_id(10).unwrap();
+    assert_eq!(server.reserve_terminal_id(None).unwrap(), 11);
 }
 
 #[cfg(windows)]

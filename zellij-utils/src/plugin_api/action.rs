@@ -3764,6 +3764,7 @@ impl TryFrom<ProtobufTiledPaneLayout> for TiledPaneLayout {
             is_expanded_in_stack: protobuf.is_expanded_in_stack,
             exclude_from_sync: protobuf.exclude_from_sync,
             run_instructions_to_ignore,
+            restored_terminal_id: None, // only read from a local resurrection layout
             hide_floating_panes: protobuf.hide_floating_panes,
             pane_initial_contents: protobuf.pane_initial_contents,
             stack_orientation: protobuf
@@ -3830,6 +3831,7 @@ impl TryFrom<ProtobufFloatingPaneLayout> for FloatingPaneLayout {
             run,
             focus: protobuf.focus,
             already_running: protobuf.already_running,
+            restored_terminal_id: None, // only read from a local resurrection layout
             pane_initial_contents: protobuf.pane_initial_contents,
             logical_position: protobuf.logical_position.map(|p| p as usize),
             borderless: protobuf.borderless,

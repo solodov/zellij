@@ -1,10 +1,12 @@
 #![cfg(unix)]
 
+use std::{collections::HashMap, path::Path};
+
 use insta::assert_snapshot;
 use zellij_integration_tests::{
     keys, normalized, LayoutInfo, TestRunner, TestSession, PROMPT, TERMINAL_SIZE,
 };
-use zellij_utils::input::command::TerminalAction;
+use zellij_utils::{cli::CliAction, input::command::TerminalAction};
 
 const RESURRECT_LAYOUT: &str = r#"
 layout {
@@ -192,6 +194,139 @@ fn force_run_starts_commands_clean_but_preserves_plain_shell_history() {
             && grid.contains("app workspace")
     });
     assert!(!String::from_utf8_lossy(&zellij.raw_bytes()).contains("PREVIOUS_APP_OUTPUT"));
+    zellij.quit();
+}
+
+#[test]
+fn terminal_ids_survive_resurrection_without_reusing_closed_ids() {
+    let layout = r#"
+        layout {
+            tab name="work" focus=true hide_floating_panes=true {
+                pane command="discarded-command"
+                pane command="restored-command" focus=true
+                floating_panes {
+                    pane command="floating-command"
+                }
+            }
+            tab name="other" {
+                pane command="other-command"
+            }
+        }
+    "#;
+    let command_name = |action| match action {
+        Some(TerminalAction::RunCommand(cmd)) => Some(cmd.command),
+        _ => None,
+    };
+    for force_run in [false, true] {
+        let mut zellij = TestRunner::new(TERMINAL_SIZE)
+            .with_config("session_serialization true\ndisable_session_metadata false")
+            .with_layout(LayoutInfo::Stringified(layout.to_owned()))
+            .start();
+        let mut saved_ids = HashMap::new();
+        for _ in 0..4 {
+            let pane = zellij.expect_pty_spawn();
+            let command = command_name(pane.terminal_action()).unwrap();
+            if command.as_os_str() == "restored-command" {
+                pane.output(b"READY_TO_SAVE\r\n");
+            }
+            saved_ids.insert(command, pane.terminal_id());
+        }
+        zellij.wait_until("the original pane is ready", |grid| {
+            grid.contains("READY_TO_SAVE")
+        });
+        let discarded = saved_ids.remove(Path::new("discarded-command")).unwrap();
+        assert_eq!(
+            zellij.run_cli_action(CliAction::ClosePane {
+                pane_id: Some(format!("terminal_{discarded}")),
+            }),
+            0
+        );
+
+        // Leave one gap between saved IDs and another beyond their maximum. The first
+        // catches renumbering, and the second catches restoring only max(saved ID) + 1.
+        zellij.send_stdin(&keys::ctrl('p'));
+        zellij.send_stdin(&keys::key('n'));
+        let last = zellij.expect_pty_spawn();
+        last.output(b"TEMPORARY_PANE\r\n");
+        zellij.wait_until("the temporary pane is ready", |grid| {
+            grid.contains("TEMPORARY_PANE")
+        });
+        assert_eq!(
+            zellij.run_cli_action(CliAction::ClosePane {
+                pane_id: Some(format!("terminal_{}", last.terminal_id())),
+            }),
+            0
+        );
+        zellij.save_session();
+        zellij.wait_for_serialized_session();
+        zellij.quit();
+
+        if force_run {
+            zellij.resurrect_with_commands(TERMINAL_SIZE);
+        } else {
+            zellij.resurrect(TERMINAL_SIZE);
+        }
+        let restored = [
+            zellij.expect_pty_spawn(),
+            zellij.expect_pty_spawn(),
+            zellij.expect_pty_spawn(),
+        ];
+        let mut actual_ids: Vec<_> = restored.iter().map(|pane| pane.terminal_id()).collect();
+        actual_ids.sort_unstable();
+        let mut expected_ids: Vec<_> = saved_ids.values().copied().collect();
+        expected_ids.sort_unstable();
+        assert_eq!(actual_ids, expected_ids);
+        let foreground = restored
+            .iter()
+            .find(|pane| pane.terminal_id() == saved_ids[Path::new("restored-command")])
+            .unwrap();
+        if force_run {
+            for pane in &restored {
+                let command = command_name(pane.terminal_action()).expect("command auto-started");
+                assert_eq!(pane.terminal_id(), saved_ids[&command]);
+            }
+            foreground.output(b"FORCE_RUN_STARTED\r\n");
+            zellij.wait_until("the restored command is running", |grid| {
+                grid.contains("FORCE_RUN_STARTED")
+            });
+        } else {
+            zellij.wait_until("the original focused pane is waiting", |grid| {
+                grid.contains("Waiting to run: restored-command")
+            });
+            assert!(foreground.terminal_action().is_none());
+            zellij.send_stdin(&keys::ENTER);
+            zellij.wait_until("the saved terminal ID acquired a shell", |_| {
+                foreground.terminal_action().is_some()
+            });
+            foreground.output(PROMPT);
+            foreground.wait_for_stdin(
+                "the saved command ran in the original terminal ID",
+                |stdin| stdin.ends_with(b"restored-command\n"),
+            );
+        }
+
+        zellij.send_stdin(&keys::ctrl('p'));
+        zellij.send_stdin(&keys::key('n'));
+        let fresh = zellij.expect_pty_spawn();
+        assert_eq!(fresh.terminal_id(), last.terminal_id() + 1);
+        zellij.quit();
+    }
+}
+
+#[test]
+fn normal_layouts_do_not_use_saved_terminal_ids() {
+    let mut zellij = TestRunner::new(TERMINAL_SIZE)
+        .with_layout(LayoutInfo::Stringified(
+            r#"layout next_terminal_id=51 { pane terminal_id=50 command="fresh-layout-command"; }"#
+                .to_owned(),
+        ))
+        .start();
+    let pane = zellij.expect_pty_spawn();
+    assert_eq!(pane.terminal_id(), 0);
+    assert!(
+        matches!(pane.terminal_action(), Some(TerminalAction::RunCommand(command))
+        if command.command.as_os_str() == "fresh-layout-command")
+    );
     zellij.quit();
 }
 

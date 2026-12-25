@@ -9,7 +9,7 @@ use std::{
     os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
 };
@@ -651,14 +651,12 @@ fn terminate_process(pid: u32) -> std::result::Result<(), std::io::Error> {
 #[derive(Clone)]
 pub(crate) struct WindowsPtyBackend {
     terminals: Arc<Mutex<BTreeMap<u32, Option<ConPtyTerminal>>>>,
-    next_terminal_id_counter: Arc<AtomicU32>,
 }
 
 impl WindowsPtyBackend {
     pub fn new() -> Result<Self, io::Error> {
         Ok(Self {
             terminals: Arc::new(Mutex::new(BTreeMap::new())),
-            next_terminal_id_counter: Arc::new(AtomicU32::new(0)),
         })
     }
 
@@ -919,19 +917,19 @@ impl WindowsPtyBackend {
         }
     }
 
-    pub fn reserve_terminal_id(&self, terminal_id: u32) {
-        self.terminals.lock().unwrap().insert(terminal_id, None);
+    /// Reserves an unused ID without replacing an existing PTY or reservation.
+    pub fn reserve_terminal_id(&self, terminal_id: u32) -> bool {
+        let mut terminals = self.terminals.lock().unwrap();
+        if let std::collections::btree_map::Entry::Vacant(slot) = terminals.entry(terminal_id) {
+            slot.insert(None);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn clear_terminal_id(&self, terminal_id: u32) {
         self.terminals.lock().unwrap().remove(&terminal_id);
-    }
-
-    pub fn next_terminal_id(&self) -> Option<u32> {
-        Some(
-            self.next_terminal_id_counter
-                .fetch_add(1, Ordering::Relaxed),
-        )
     }
 }
 

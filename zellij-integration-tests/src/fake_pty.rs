@@ -102,12 +102,24 @@ impl SharedPtys {
         result
     }
 
-    pub(crate) fn next_terminal_id(&self) -> u32 {
-        self.mutate(|fake_pty_registry| {
-            let terminal_id = fake_pty_registry.next_terminal_id;
-            fake_pty_registry.next_terminal_id += 1;
-            terminal_id
+    /// Allocates a fresh or saved ID without replacing an existing terminal.
+    pub(crate) fn allocate_terminal_id(&self, restored_id: Option<u32>) -> Option<u32> {
+        self.mutate(|registry| {
+            let id = restored_id.unwrap_or(registry.next_terminal_id);
+            if registry.fake_pty_states.contains_key(&id) {
+                return None;
+            }
+            registry.next_terminal_id = registry.next_terminal_id.max(id.checked_add(1)?);
+            Some(id)
         })
+    }
+
+    pub(crate) fn terminal_id_watermark(&self) -> u32 {
+        self.read(|registry| registry.next_terminal_id)
+    }
+
+    pub(crate) fn advance_terminal_id_watermark(&self, next_id: u32) {
+        self.mutate(|registry| registry.next_terminal_id = registry.next_terminal_id.max(next_id));
     }
 
     pub(crate) fn register(

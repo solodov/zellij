@@ -746,6 +746,9 @@ pub struct Layout {
     pub swap_floating_layouts: Vec<SwapFloatingLayout>,
     #[serde(default)]
     pub session_attention_muted: bool,
+    /// The terminal ID allocator's next value from the session snapshot, not a layout setting.
+    #[serde(skip)]
+    pub next_terminal_id: Option<u32>,
 }
 
 impl std::fmt::Debug for Layout {
@@ -760,6 +763,9 @@ impl std::fmt::Debug for Layout {
             .field("swap_floating_layouts", &self.swap_floating_layouts);
         if self.session_attention_muted {
             debug_struct.field("session_attention_muted", &self.session_attention_muted);
+        }
+        if let Some(next_terminal_id) = self.next_terminal_id {
+            debug_struct.field("next_terminal_id", &next_terminal_id);
         }
         debug_struct.finish()
     }
@@ -843,7 +849,7 @@ impl FromStr for PercentOrFixed {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
 pub struct FloatingPaneLayout {
     pub name: Option<String>,
     pub height: Option<PercentOrFixed>,
@@ -865,29 +871,42 @@ pub struct FloatingPaneLayout {
     pub attention_muted: Option<bool>,
     #[serde(default)]
     pub ignore_output: Option<bool>,
+    /// Only used when starting the session that owns the saved layout.
+    #[serde(skip)]
+    pub restored_terminal_id: Option<u32>,
+}
+
+impl fmt::Debug for FloatingPaneLayout {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let mut debug = f.debug_struct("FloatingPaneLayout");
+        debug
+            .field("name", &self.name)
+            .field("height", &self.height)
+            .field("width", &self.width)
+            .field("x", &self.x)
+            .field("y", &self.y)
+            .field("pinned", &self.pinned)
+            .field("borderless", &self.borderless)
+            .field("border_style", &self.border_style)
+            .field("run", &self.run)
+            .field("focus", &self.focus)
+            .field("already_running", &self.already_running)
+            .field("pane_initial_contents", &self.pane_initial_contents)
+            .field("logical_position", &self.logical_position)
+            .field("default_fg", &self.default_fg)
+            .field("default_bg", &self.default_bg)
+            .field("attention_muted", &self.attention_muted)
+            .field("ignore_output", &self.ignore_output);
+        if let Some(id) = self.restored_terminal_id {
+            debug.field("restored_terminal_id", &id);
+        }
+        debug.finish()
+    }
 }
 
 impl FloatingPaneLayout {
     pub fn new() -> Self {
-        FloatingPaneLayout {
-            name: None,
-            height: None,
-            width: None,
-            x: None,
-            y: None,
-            pinned: None,
-            borderless: None,
-            border_style: None,
-            run: None,
-            focus: None,
-            already_running: false,
-            pane_initial_contents: None,
-            logical_position: None,
-            default_fg: None,
-            default_bg: None,
-            attention_muted: None,
-            ignore_output: None,
-        }
+        Self::default()
     }
     pub fn add_cwd_to_layout(&mut self, cwd: &PathBuf) {
         match self.run.as_mut() {
@@ -913,12 +932,13 @@ impl From<&TiledPaneLayout> for FloatingPaneLayout {
             border_style: pane_layout.border_style,
             attention_muted: pane_layout.attention_muted,
             ignore_output: pane_layout.ignore_output,
+            restored_terminal_id: pane_layout.restored_terminal_id,
             ..Default::default()
         }
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
 pub struct TiledPaneLayout {
     pub children_split_direction: SplitDirection,
     pub name: Option<String>,
@@ -943,6 +963,43 @@ pub struct TiledPaneLayout {
     pub attention_muted: Option<bool>,
     #[serde(default)]
     pub ignore_output: Option<bool>,
+    /// Only used when starting the session that owns the saved layout.
+    #[serde(skip)]
+    pub restored_terminal_id: Option<u32>,
+}
+
+impl fmt::Debug for TiledPaneLayout {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let mut debug = f.debug_struct("TiledPaneLayout");
+        debug
+            .field("children_split_direction", &self.children_split_direction)
+            .field("name", &self.name)
+            .field("children", &self.children)
+            .field("split_size", &self.split_size)
+            .field("run", &self.run)
+            .field("borderless", &self.borderless)
+            .field("border_style", &self.border_style)
+            .field("focus", &self.focus)
+            .field("external_children_index", &self.external_children_index)
+            .field("children_are_stacked", &self.children_are_stacked)
+            .field("is_expanded_in_stack", &self.is_expanded_in_stack)
+            .field("stack_orientation", &self.stack_orientation)
+            .field("exclude_from_sync", &self.exclude_from_sync)
+            .field(
+                "run_instructions_to_ignore",
+                &self.run_instructions_to_ignore,
+            )
+            .field("hide_floating_panes", &self.hide_floating_panes)
+            .field("pane_initial_contents", &self.pane_initial_contents)
+            .field("default_fg", &self.default_fg)
+            .field("default_bg", &self.default_bg)
+            .field("attention_muted", &self.attention_muted)
+            .field("ignore_output", &self.ignore_output);
+        if let Some(id) = self.restored_terminal_id {
+            debug.field("restored_terminal_id", &id);
+        }
+        debug.finish()
+    }
 }
 
 impl TiledPaneLayout {
@@ -1086,15 +1143,23 @@ impl TiledPaneLayout {
         Ok(layouts)
     }
     pub fn extract_run_instructions(&self) -> Vec<Option<Run>> {
+        self.extract_pane_launches()
+            .into_iter()
+            .map(|(run, _)| run)
+            .collect()
+    }
+
+    /// Returns commands and saved IDs together in the order the layout positions its panes.
+    pub fn extract_pane_launches(&self) -> Vec<(Option<Run>, Option<u32>)> {
         // the order of these run instructions is significant and needs to be the same
         // as the order of the "flattened" layout panes received from eg. position_panes_in_space
         let mut run_instructions = vec![];
         if self.children.is_empty() {
-            run_instructions.push(self.run.clone());
+            run_instructions.push((self.run.clone(), self.restored_terminal_id));
         }
         let mut run_instructions_of_children = vec![];
         for child in &self.children {
-            let mut child_run_instructions = child.extract_run_instructions();
+            let mut child_run_instructions = child.extract_pane_launches();
             // add the only first child to run_instructions only adding the others after all the
             // childfree panes have been added so that the returned vec will be sorted breadth-first
             if !child_run_instructions.is_empty() {
@@ -1107,7 +1172,7 @@ impl TiledPaneLayout {
         for instruction_to_ignore in &self.run_instructions_to_ignore {
             if let Some(position) = run_instructions
                 .iter()
-                .position(|i| i == instruction_to_ignore)
+                .position(|(run, _)| run == instruction_to_ignore)
             {
                 run_instructions.remove(position);
                 successfully_ignored += 1;
@@ -1123,8 +1188,8 @@ impl TiledPaneLayout {
                 .len()
                 .saturating_sub(successfully_ignored)
             {
-                if let Some(position) = run_instructions.iter().position(|i| {
-                    match i {
+                if let Some(position) = run_instructions.iter().position(|(run, _)| {
+                    match run {
                         // this is because a bare CWD instruction should be overridden by a terminal
                         // in run_instructions_to_ignore (for cases where the cwd for example comes
                         // from a global layout cwd and the pane is actually just a bare pane that

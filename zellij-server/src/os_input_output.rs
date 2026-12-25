@@ -31,7 +31,7 @@ use std::{
     path::PathBuf,
     process::Command,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicUsize, Ordering},
         Arc, Mutex,
     },
 };
@@ -344,6 +344,7 @@ impl ClientSender {
 #[derive(Clone)]
 pub struct ServerOsInputOutput {
     pty_backend: PtyBackendImpl,
+    next_terminal_id: Arc<AtomicU32>,
     client_senders: Arc<Mutex<HashMap<ClientId, ClientSender>>>,
     cached_resizes: Arc<Mutex<Option<BTreeMap<u32, (u16, u16, Option<u16>, Option<u16>)>>>>,
 }
@@ -376,7 +377,7 @@ pub trait ServerOsApi: Send + Sync {
         width_in_pixels: Option<u16>,
         height_in_pixels: Option<u16>,
     ) -> Result<()>;
-    /// Spawn a new terminal, with a terminal action. The returned tuple contains:
+    /// Spawns a terminal, optionally with an unused saved ID. The returned tuple contains:
     /// - terminal_id (u32)
     /// - an async reader for the PTY output
     /// - the child process PID, if available (Option<u32>)
@@ -386,11 +387,18 @@ pub trait ServerOsApi: Send + Sync {
         quit_cb: Box<dyn Fn(PaneId, Option<i32>, RunCommand) + Send>,
         default_editor: Option<PathBuf>,
         pane_env: &PaneEnv,
+        restored_terminal_id: Option<u32>,
     ) -> Result<(u32, Box<dyn AsyncReader>, Option<u32>)>;
-    // reserves a terminal id without actually opening a terminal
-    fn reserve_terminal_id(&self) -> Result<u32> {
+    /// Reserves the requested or next fresh ID without opening a PTY.
+    fn reserve_terminal_id(&self, _restored_terminal_id: Option<u32>) -> Result<u32> {
         unimplemented!()
     }
+    /// Returns the next fresh terminal ID, including IDs consumed by closed panes.
+    fn terminal_id_watermark(&self) -> u32 {
+        0
+    }
+    /// Keeps fresh allocations at or above the watermark saved with the session.
+    fn advance_terminal_id_watermark(&self, _next_terminal_id: u32) {}
     /// Write bytes to the standard input of the virtual terminal referred to by `terminal_id`.
     fn write_to_tty_stdin(&self, terminal_id: u32, buf: &[u8]) -> Result<usize>;
     /// Restore sane PTY input/output settings without sending input or restarting the process.
@@ -479,15 +487,10 @@ impl ServerOsApi for ServerOsInputOutput {
         quit_cb: Box<dyn Fn(PaneId, Option<i32>, RunCommand) + Send>,
         default_editor: Option<PathBuf>,
         pane_env: &PaneEnv,
+        restored_terminal_id: Option<u32>,
     ) -> Result<(u32, Box<dyn AsyncReader>, Option<u32>)> {
         let err_context = || "failed to spawn terminal".to_string();
-
-        let terminal_id = self
-            .pty_backend
-            .next_terminal_id()
-            .context("no more terminal IDs left to allocate")?;
-
-        self.pty_backend.reserve_terminal_id(terminal_id);
+        let terminal_id = self.reserve_terminal_id(restored_terminal_id)?;
 
         let (cmd, failover_cmd) = build_command(terminal_action, default_editor, pane_env);
 
@@ -498,13 +501,38 @@ impl ServerOsApi for ServerOsInputOutput {
 
         Ok((terminal_id, async_reader, Some(child_fd as u32)))
     }
-    fn reserve_terminal_id(&self) -> Result<u32> {
-        let terminal_id = self
-            .pty_backend
-            .next_terminal_id()
-            .context("no more terminal IDs available")?;
-        self.pty_backend.reserve_terminal_id(terminal_id);
+    fn reserve_terminal_id(&self, restored_terminal_id: Option<u32>) -> Result<u32> {
+        let terminal_id = match restored_terminal_id {
+            Some(id) => {
+                let next = id.checked_add(1).context("invalid saved terminal ID")?;
+                self.advance_terminal_id_watermark(next);
+                id
+            },
+            None => loop {
+                let id = self.terminal_id_watermark();
+                let next = id
+                    .checked_add(1)
+                    .context("no more terminal IDs left to allocate")?;
+                if self
+                    .next_terminal_id
+                    .compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    break id;
+                }
+            },
+        };
+        if !self.pty_backend.reserve_terminal_id(terminal_id) {
+            return Err(anyhow!("Terminal ID {terminal_id} is already reserved"));
+        }
         Ok(terminal_id)
+    }
+    fn terminal_id_watermark(&self) -> u32 {
+        self.next_terminal_id.load(Ordering::Relaxed)
+    }
+    fn advance_terminal_id_watermark(&self, next_terminal_id: u32) {
+        self.next_terminal_id
+            .fetch_max(next_terminal_id, Ordering::Relaxed);
     }
     fn write_to_tty_stdin(&self, terminal_id: u32, buf: &[u8]) -> Result<usize> {
         self.pty_backend.write_to_tty_stdin(terminal_id, buf)
@@ -800,6 +828,7 @@ impl Clone for Box<dyn ServerOsApi> {
 pub fn get_server_os_input() -> Result<ServerOsInputOutput, std::io::Error> {
     Ok(ServerOsInputOutput {
         pty_backend: PtyBackendImpl::new()?,
+        next_terminal_id: Arc::new(AtomicU32::new(0)),
         client_senders: Arc::new(Mutex::new(HashMap::new())),
         cached_resizes: Arc::new(Mutex::new(None)),
     })

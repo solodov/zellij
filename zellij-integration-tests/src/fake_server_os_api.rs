@@ -92,8 +92,12 @@ impl ServerOsApi for FakeServerOsApi {
         quit_cb: Box<dyn Fn(PaneId, Option<i32>, RunCommand) + Send>,
         _default_editor: Option<PathBuf>,
         pane_env: &PaneEnv,
+        restored_terminal_id: Option<u32>,
     ) -> Result<(u32, Box<dyn AsyncReader>, Option<u32>)> {
-        let terminal_id = self.shared_ptys.next_terminal_id();
+        let terminal_id = self
+            .shared_ptys
+            .allocate_terminal_id(restored_terminal_id)
+            .context("could not allocate a fake terminal ID")?;
         let opened_file_contents = match &terminal_action {
             TerminalAction::OpenFile(payload) => self
                 .fake_filesystem
@@ -121,12 +125,22 @@ impl ServerOsApi for FakeServerOsApi {
             Some(FAKE_PID_BASE + terminal_id),
         ))
     }
-    fn reserve_terminal_id(&self) -> Result<u32> {
-        let terminal_id = self.shared_ptys.next_terminal_id();
+    fn reserve_terminal_id(&self, restored_terminal_id: Option<u32>) -> Result<u32> {
+        let terminal_id = self
+            .shared_ptys
+            .allocate_terminal_id(restored_terminal_id)
+            .context("could not reserve a fake terminal ID")?;
         let _ = self
             .shared_ptys
             .register(terminal_id, None, None, PaneEnv::new());
         Ok(terminal_id)
+    }
+    fn terminal_id_watermark(&self) -> u32 {
+        self.shared_ptys.terminal_id_watermark()
+    }
+    fn advance_terminal_id_watermark(&self, next_terminal_id: u32) {
+        self.shared_ptys
+            .advance_terminal_id_watermark(next_terminal_id);
     }
     fn write_to_tty_stdin(&self, terminal_id: u32, buf: &[u8]) -> Result<usize> {
         if self.shared_ptys.append_stdin(terminal_id, buf) {

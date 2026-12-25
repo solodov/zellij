@@ -32,6 +32,7 @@ pub struct TabLayoutManifest {
 
 #[derive(Default, Debug, Clone)]
 pub struct PaneLayoutManifest {
+    pub terminal_id: Option<u32>,
     pub geom: PaneGeom,
     pub stack_orientation: Option<StackListOrientation>,
     pub run: Option<Run>,
@@ -47,14 +48,41 @@ pub struct PaneLayoutManifest {
     pub ignore_output: bool,
 }
 
+/// Exports a reusable layout without the live session's terminal identities.
 pub fn serialize_session_layout(
+    mut global_layout_manifest: GlobalLayoutManifest,
+) -> Result<(String, BTreeMap<String, String>), &'static str> {
+    for (_, tab) in &mut global_layout_manifest.tabs {
+        for pane in tab.tiled_panes.iter_mut().chain(&mut tab.floating_panes) {
+            pane.terminal_id = None;
+        }
+    }
+    serialize_layout(global_layout_manifest, None)
+}
+
+/// Saves terminal identities and their allocator watermark in the layout snapshot.
+pub fn serialize_resurrection_layout(
     global_layout_manifest: GlobalLayoutManifest,
+    next_terminal_id: u32,
+) -> Result<(String, BTreeMap<String, String>), &'static str> {
+    serialize_layout(global_layout_manifest, Some(next_terminal_id))
+}
+
+fn serialize_layout(
+    global_layout_manifest: GlobalLayoutManifest,
+    next_terminal_id: Option<u32>,
 ) -> Result<(String, BTreeMap<String, String>), &'static str> {
     // BTreeMap is the pane contents and their file names
     let mut document = KdlDocument::new();
     let mut pane_contents = BTreeMap::new();
     let mut layout_node = KdlNode::new("layout");
     let mut layout_node_children = KdlDocument::new();
+    if let Some(next_terminal_id) = next_terminal_id {
+        layout_node.entries_mut().push(KdlEntry::new_prop(
+            "next_terminal_id",
+            i64::from(next_terminal_id),
+        ));
+    }
     if global_layout_manifest.session_attention_muted {
         layout_node.entries_mut().push(KdlEntry::new_prop(
             "session_attention_muted",
@@ -231,6 +259,7 @@ fn serialize_tiled_pane(
     let has_children = layout.external_children_index.is_some() || !layout.children.is_empty();
 
     let mut tiled_pane_node = KdlNode::new("pane");
+    serialize_terminal_id(&mut tiled_pane_node, layout.restored_terminal_id);
     serialize_pane_title_and_attributes(
         &command,
         &edit,
@@ -750,6 +779,7 @@ fn serialize_floating_pane(
     pane_contents: &mut BTreeMap<String, String>,
 ) -> KdlNode {
     let mut floating_pane_node = KdlNode::new("pane");
+    serialize_terminal_id(&mut floating_pane_node, layout.restored_terminal_id);
     let mut floating_pane_node_children = KdlDocument::new();
     let (command, args) = extract_command_and_args(&layout.run);
     let (plugin, plugin_config) = extract_plugin_and_config(&layout.run);
@@ -830,6 +860,13 @@ fn stack_layout_from_manifest(
     }
 }
 
+fn serialize_terminal_id(node: &mut KdlNode, terminal_id: Option<u32>) {
+    if let Some(terminal_id) = terminal_id {
+        node.entries_mut()
+            .push(KdlEntry::new_prop("terminal_id", i64::from(terminal_id)));
+    }
+}
+
 fn serialize_attention_flags(
     attention_muted: Option<bool>,
     ignore_output: Option<bool>,
@@ -889,6 +926,7 @@ fn tiled_pane_layout_from_manifest(
             None, None, false, None, None, None, None, None, None, None, None,
         ));
     TiledPaneLayout {
+        restored_terminal_id: manifest.and_then(|m| m.terminal_id),
         split_size,
         run,
         borderless,
@@ -1002,6 +1040,7 @@ fn get_floating_panes_layout_from_panegeoms(
                 run.as_mut().map(|r| r.add_cwd(cwd));
             }
             FloatingPaneLayout {
+                restored_terminal_id: m.terminal_id,
                 name: m.title.clone(),
                 height: Some(at_least_one(m.geom.rows.into())),
                 width: Some(at_least_one(m.geom.cols.into())),
@@ -1602,6 +1641,7 @@ mod tests {
     fn can_serialize_tab_with_a_single_tiled_pane_and_a_floating_pane() {
         let tab_layout_manifest = TabLayoutManifest {
             tiled_panes: vec![PaneLayoutManifest {
+                terminal_id: Some(14),
                 title: Some("my-only-tiled-pane".to_owned()),
                 geom: PaneGeom {
                     x: 0,
@@ -1615,6 +1655,7 @@ mod tests {
                 ..Default::default()
             }],
             floating_panes: vec![PaneLayoutManifest {
+                terminal_id: Some(3),
                 title: Some("my-floating-pane".to_owned()),
                 geom: PaneGeom {
                     x: 1,
@@ -1633,6 +1674,13 @@ mod tests {
             tabs: vec![("Tab #1".to_owned(), tab_layout_manifest)],
             ..Default::default()
         };
+        let (saved, _) = serialize_resurrection_layout(global_layout_manifest.clone(), 21).unwrap();
+        let layout = Layout::from_kdl(&saved, None, None, None).unwrap();
+        assert_eq!(layout.next_terminal_id, Some(21));
+        let (_, tiled, floating) = &layout.tabs[0];
+        assert_eq!(tiled.extract_pane_launches()[0].1, Some(14));
+        assert_eq!(floating[0].restored_terminal_id, Some(3));
+
         let kdl = serialize_session_layout(global_layout_manifest).unwrap();
         expect![[r#"
             layout {

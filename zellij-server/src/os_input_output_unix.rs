@@ -26,10 +26,7 @@ use std::{
         process::CommandExt,
     },
     process::{Child, Command},
-    sync::{
-        atomic::{AtomicU32, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
@@ -310,7 +307,6 @@ fn handle_terminal(
 pub(crate) struct UnixPtyBackend {
     orig_termios: Arc<Mutex<Option<termios::Termios>>>,
     terminal_id_to_raw_fd: Arc<Mutex<BTreeMap<u32, Option<RawFd>>>>,
-    next_terminal_id_counter: Arc<AtomicU32>,
 }
 
 /// Try to write as many bytes from `buf` as possible to `fd` without blocking.
@@ -342,7 +338,6 @@ impl UnixPtyBackend {
         Ok(Self {
             orig_termios: Arc::new(Mutex::new(current_termios)),
             terminal_id_to_raw_fd: Arc::new(Mutex::new(BTreeMap::new())),
-            next_terminal_id_counter: Arc::new(AtomicU32::new(0)),
         })
     }
 
@@ -513,11 +508,15 @@ impl UnixPtyBackend {
         Ok(())
     }
 
-    pub fn reserve_terminal_id(&self, terminal_id: u32) {
-        self.terminal_id_to_raw_fd
-            .lock()
-            .unwrap()
-            .insert(terminal_id, None);
+    /// Reserves an unused ID without replacing an existing PTY or reservation.
+    pub fn reserve_terminal_id(&self, terminal_id: u32) -> bool {
+        let mut terminals = self.terminal_id_to_raw_fd.lock().unwrap();
+        if let std::collections::btree_map::Entry::Vacant(slot) = terminals.entry(terminal_id) {
+            slot.insert(None);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn clear_terminal_id(&self, terminal_id: u32) {
@@ -525,13 +524,6 @@ impl UnixPtyBackend {
             .lock()
             .unwrap()
             .remove(&terminal_id);
-    }
-
-    pub fn next_terminal_id(&self) -> Option<u32> {
-        Some(
-            self.next_terminal_id_counter
-                .fetch_add(1, Ordering::Relaxed),
-        )
     }
 }
 
@@ -599,7 +591,6 @@ mod tests {
                 (2, Some(other.master.as_raw_fd())),
                 (3, None),
             ]))),
-            next_terminal_id_counter: Arc::new(AtomicU32::new(4)),
         };
         backend.reset_terminal(1).unwrap();
         let attrs = termios::tcgetattr(&target.slave).unwrap();

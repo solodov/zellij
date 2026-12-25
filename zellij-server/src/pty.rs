@@ -281,6 +281,7 @@ pub(crate) struct Pty {
     terminals_with_shell_cwd: HashSet<u32>,
     resurrect_commands: HashMap<u32, ResurrectCommand>,
     pending_restored_panes: HashSet<u32>,
+    saved_terminal_ids: HashSet<u32>,
     session_id: Option<String>,
 }
 
@@ -917,8 +918,9 @@ pub(crate) fn pty_thread_main(mut pty: Pty, layout: Box<Layout>, session_id: Str
                 let err_context = || format!("Failed to dump layout");
                 pty.populate_session_layout_metadata(&mut session_layout_metadata);
                 if session_layout_metadata.is_dirty() {
-                    match session_serialization::serialize_session_layout(
+                    match session_serialization::serialize_resurrection_layout(
                         session_layout_metadata.into(),
+                        pty.terminal_id_watermark(),
                     ) {
                         Ok(kdl_layout_and_pane_contents) => {
                             pty.bus
@@ -943,8 +945,9 @@ pub(crate) fn pty_thread_main(mut pty: Pty, layout: Box<Layout>, session_id: Str
                 completion_tx: _completion_tx, // Dropped at end to signal completion
             } => {
                 pty.populate_session_layout_metadata(&mut session_layout_metadata);
-                match session_serialization::serialize_session_layout(
+                match session_serialization::serialize_resurrection_layout(
                     session_layout_metadata.into(),
+                    pty.terminal_id_watermark(),
                 ) {
                     Ok(kdl_and_files) => {
                         // Cache is keyed by the stable session id, not the name.
@@ -1108,9 +1111,51 @@ impl Pty {
             terminals_with_shell_cwd: HashSet::new(),
             resurrect_commands: HashMap::new(),
             pending_restored_panes: HashSet::new(),
+            saved_terminal_ids: HashSet::new(),
             session_id: None,
         }
     }
+    /// Loads the owning session's ID reservations before any tabs can spawn terminals.
+    pub(crate) fn restore_terminal_ids(&mut self, layout: &Layout) {
+        let Some(next_terminal_id) = layout.next_terminal_id else {
+            return; // Older snapshots have no allocation watermark or saved IDs.
+        };
+        if let Some(os_input) = &self.bus.os_input {
+            os_input.advance_terminal_id_watermark(next_terminal_id);
+        }
+        let mut duplicates = HashSet::new();
+        for (_, tiled, floating) in &layout.tabs {
+            let tiled = tiled.extract_pane_launches().into_iter();
+            let floating = floating
+                .iter()
+                .filter(|pane| !pane.already_running)
+                .map(|pane| (pane.run.clone(), pane.restored_terminal_id));
+            for (run, id) in tiled.chain(floating) {
+                if let Some(id) = id.filter(|_| !matches!(run, Some(Run::Plugin(_)))) {
+                    if id >= next_terminal_id {
+                        log::warn!(
+                            "Ignoring saved terminal ID {id} outside the allocation watermark"
+                        );
+                    } else if !self.saved_terminal_ids.insert(id) {
+                        duplicates.insert(id);
+                    }
+                }
+            }
+        }
+        // A duplicate leaves ownership ambiguous. Neither pane should inherit that ID.
+        for id in duplicates {
+            self.saved_terminal_ids.remove(&id);
+            log::warn!("Ignoring duplicate saved terminal ID {id}");
+        }
+    }
+
+    fn terminal_id_watermark(&self) -> u32 {
+        self.bus
+            .os_input
+            .as_ref()
+            .map_or(0, |os_input| os_input.terminal_id_watermark())
+    }
+
     pub fn get_default_terminal(
         &self,
         cwd: Option<PathBuf>,
@@ -1306,7 +1351,7 @@ impl Pty {
                 .os_input
                 .as_mut()
                 .context("couldn't get mutable reference to OS interface")
-                .and_then(|os_input| os_input.reserve_terminal_id())
+                .and_then(|os_input| os_input.reserve_terminal_id(None))
                 .with_context(err_context)?;
             if let Some(origin_pane_id) = origin_pane_id {
                 self.origin_pane_ids.insert(terminal_id, origin_pane_id);
@@ -1376,6 +1421,7 @@ impl Pty {
                     quit_cb,
                     self.default_editor.clone(),
                     &pane_env,
+                    None,
                 )
             });
         if let Some(origin_pane_id) = origin_pane_id {
@@ -1473,11 +1519,11 @@ impl Pty {
             }
         }
 
-        let extracted_run_instructions = layout.extract_run_instructions();
+        let extracted_run_instructions = layout.extract_pane_launches();
         let extracted_floating_run_instructions = floating_panes_layout
             .iter()
             .filter(|f| !f.already_running)
-            .map(|f| f.run.clone());
+            .map(|f| (f.run.clone(), f.restored_terminal_id));
         let mut new_pane_pids: Vec<(u32, bool, Option<RunCommand>, Result<Box<dyn AsyncReader>>)> =
             vec![]; // (terminal_id,
                     // starts_held,
@@ -1495,7 +1541,7 @@ impl Pty {
 
         let mut originating_plugins_to_inform = vec![];
 
-        for run_instruction in extracted_run_instructions {
+        for (run_instruction, id) in extracted_run_instructions {
             let originating_plugin = run_instruction.as_ref().and_then(|r| {
                 if let Run::Command(run_command) = r {
                     run_command.originating_plugin.clone()
@@ -1505,7 +1551,7 @@ impl Pty {
             });
             let mut terminal_id = None;
             if let Some(new_pane_data) =
-                self.apply_run_instruction(run_instruction, default_shell.clone(), restored)?
+                self.apply_run_instruction(run_instruction, default_shell.clone(), restored, id)?
             {
                 terminal_id = Some(new_pane_data.0);
                 new_pane_pids.push(new_pane_data);
@@ -1515,7 +1561,7 @@ impl Pty {
                 originating_plugins_to_inform.push((terminal_id, originating_plugin));
             }
         }
-        for run_instruction in extracted_floating_run_instructions {
+        for (run_instruction, id) in extracted_floating_run_instructions {
             let originating_plugin = run_instruction.as_ref().and_then(|r| {
                 if let Run::Command(run_command) = r {
                     run_command.originating_plugin.clone()
@@ -1525,7 +1571,7 @@ impl Pty {
             });
             let mut terminal_id = None;
             if let Some(new_pane_data) =
-                self.apply_run_instruction(run_instruction, default_shell.clone(), restored)?
+                self.apply_run_instruction(run_instruction, default_shell.clone(), restored, id)?
             {
                 terminal_id = Some(new_pane_data.0);
                 new_floating_panes_pids.push(new_pane_data);
@@ -1718,7 +1764,7 @@ impl Pty {
             });
             let mut terminal_id = None;
             if let Some(new_pane_data) =
-                self.apply_run_instruction(run_instruction, default_shell.clone(), false)?
+                self.apply_run_instruction(run_instruction, default_shell.clone(), false, None)?
             {
                 terminal_id = Some(new_pane_data.0);
                 new_pane_pids.push(new_pane_data);
@@ -1738,7 +1784,7 @@ impl Pty {
             });
             let mut terminal_id = None;
             if let Some(new_pane_data) =
-                self.apply_run_instruction(run_instruction, default_shell.clone(), false)?
+                self.apply_run_instruction(run_instruction, default_shell.clone(), false, None)?
             {
                 terminal_id = Some(new_pane_data.0);
                 new_floating_panes_pids.push(new_pane_data);
@@ -1868,12 +1914,18 @@ impl Pty {
         run_instruction: Option<Run>,
         default_shell: TerminalAction,
         restored: bool,
+        saved_terminal_id: Option<u32>,
     ) -> Result<Option<(u32, bool, Option<RunCommand>, Result<Box<dyn AsyncReader>>)>> {
         // terminal_id,
         // starts_held,
         // command
         // successfully opened
         let err_context = || format!("failed to apply run instruction");
+        let restored_terminal_id = saved_terminal_id.filter(|id| {
+            restored
+                && !matches!(run_instruction, Some(Run::Plugin(_)))
+                && self.saved_terminal_ids.remove(id)
+        });
         let quit_cb = Box::new({
             let senders = self.bus.senders.clone();
             move |pane_id, exit_status, _command| {
@@ -1946,7 +1998,7 @@ impl Pty {
                         .as_mut()
                         .context("no OS I/O interface found")
                         .with_context(err_context)?
-                        .reserve_terminal_id()
+                        .reserve_terminal_id(restored_terminal_id)
                     {
                         Ok(terminal_id) => {
                             Ok(Some((
@@ -1970,6 +2022,7 @@ impl Pty {
                             quit_cb,
                             self.default_editor.clone(),
                             &pane_spawn_env(&self.pane_env, None, restored),
+                            restored_terminal_id,
                         )
                         .with_context(err_context)
                     {
@@ -2010,6 +2063,7 @@ impl Pty {
                         quit_cb,
                         self.default_editor.clone(),
                         &pane_spawn_env(&self.pane_env, None, false),
+                        restored_terminal_id,
                     )
                     .with_context(err_context)
                 {
@@ -2045,6 +2099,7 @@ impl Pty {
                         quit_cb,
                         self.default_editor.clone(),
                         &pane_spawn_env(&self.pane_env, None, false),
+                        restored_terminal_id,
                     )
                     .with_context(err_context)
                 {
@@ -2076,6 +2131,7 @@ impl Pty {
                         quit_cb,
                         self.default_editor.clone(),
                         &pane_spawn_env(&self.pane_env, None, false),
+                        restored_terminal_id,
                     )
                     .with_context(err_context)
                 {

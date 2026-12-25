@@ -2315,6 +2315,7 @@ fn test_client_messages() {
                     already_running: true,
                     pane_initial_contents: Some("pane_initial_contents".to_owned()),
                     logical_position: Some(15),
+                    restored_terminal_id: None,
                     default_fg: None,
                     default_bg: None,
                     border_style: None,
