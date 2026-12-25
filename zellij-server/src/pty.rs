@@ -1505,7 +1505,7 @@ impl Pty {
             });
             let mut terminal_id = None;
             if let Some(new_pane_data) =
-                self.apply_run_instruction(run_instruction, default_shell.clone())?
+                self.apply_run_instruction(run_instruction, default_shell.clone(), restored)?
             {
                 terminal_id = Some(new_pane_data.0);
                 new_pane_pids.push(new_pane_data);
@@ -1525,7 +1525,7 @@ impl Pty {
             });
             let mut terminal_id = None;
             if let Some(new_pane_data) =
-                self.apply_run_instruction(run_instruction, default_shell.clone())?
+                self.apply_run_instruction(run_instruction, default_shell.clone(), restored)?
             {
                 terminal_id = Some(new_pane_data.0);
                 new_floating_panes_pids.push(new_pane_data);
@@ -1718,7 +1718,7 @@ impl Pty {
             });
             let mut terminal_id = None;
             if let Some(new_pane_data) =
-                self.apply_run_instruction(run_instruction, default_shell.clone())?
+                self.apply_run_instruction(run_instruction, default_shell.clone(), false)?
             {
                 terminal_id = Some(new_pane_data.0);
                 new_pane_pids.push(new_pane_data);
@@ -1738,7 +1738,7 @@ impl Pty {
             });
             let mut terminal_id = None;
             if let Some(new_pane_data) =
-                self.apply_run_instruction(run_instruction, default_shell.clone())?
+                self.apply_run_instruction(run_instruction, default_shell.clone(), false)?
             {
                 terminal_id = Some(new_pane_data.0);
                 new_floating_panes_pids.push(new_pane_data);
@@ -1862,10 +1862,12 @@ impl Pty {
             )]));
     }
 
+    /// Reserves held terminals or spawns them, marking saved commands that start immediately.
     fn apply_run_instruction(
         &mut self,
         run_instruction: Option<Run>,
         default_shell: TerminalAction,
+        restored: bool,
     ) -> Result<Option<(u32, bool, Option<RunCommand>, Result<Box<dyn AsyncReader>>)>> {
         // terminal_id,
         // starts_held,
@@ -1967,7 +1969,7 @@ impl Pty {
                             cmd,
                             quit_cb,
                             self.default_editor.clone(),
-                            &pane_spawn_env(&self.pane_env, None, false),
+                            &pane_spawn_env(&self.pane_env, None, restored),
                         )
                         .with_context(err_context)
                     {

@@ -161,6 +161,7 @@ fn force_run_starts_commands_clean_but_preserves_plain_shell_history() {
     };
     for _ in 0..2 {
         let pane = zellij.expect_pty_spawn();
+        assert_eq!(pane.env_var("ZELLIJ_PANE_RESURRECTED"), None);
         if is_saved_command(pane.terminal_action()) {
             pane.output(b"PREVIOUS_APP_OUTPUT\r\n\x1b]2;app workspace\x07");
         } else {
@@ -180,6 +181,10 @@ fn force_run_starts_commands_clean_but_preserves_plain_shell_history() {
         .iter()
         .find(|pane| is_saved_command(pane.terminal_action()))
         .expect("the saved command should be started without waiting for Enter");
+    for pane in &panes {
+        let expected = (pane.terminal_id() == command.terminal_id()).then_some("1");
+        assert_eq!(pane.env_var("ZELLIJ_PANE_RESURRECTED").as_deref(), expected);
+    }
     command.output(b"FRESH_APP_OUTPUT\r\n");
     zellij.wait_until("only the shell replays saved output", |grid| {
         grid.contains("FRESH_APP_OUTPUT")
