@@ -89,6 +89,7 @@ pub struct MouseEffect {
     pub suppress_scroll_mode_sync: bool,
     pub open_context_menu: Option<ContextMenuRequest>,
     pub run_actions: Option<Vec<Action>>,
+    pub(crate) acme_pane_tab_drop: Option<PaneId>,
     pub pane_resized: bool,
 }
 
@@ -1774,14 +1775,29 @@ impl MouseHandler {
         }
     }
 
+    /// Finish a control-square drag locally, or hand a drop on the native tab bar to Screen.
     fn stop_acme_handle_drag(
         tab: &mut Tab,
         position: Position,
         client_id: ClientId,
     ) -> Result<MouseEffect> {
+        if tab.mouse_gesture_owner != Some(client_id) {
+            return Ok(MouseEffect::default());
+        }
         let Some(drag_state) = tab.acme_handle_drag.take() else {
             return Ok(MouseEffect::default());
         };
+        // The topmost pane's square can be just one row below the bar. Crossing onto the bar
+        // is a drop even if the pointer didn't travel far enough for an in-tab drag.
+        if super::native_acme_tab_bar_enabled(tab.pane_frame_style)
+            && position.line() == 0
+            && drag_state.start_position.line() > 0
+        {
+            return Ok(MouseEffect {
+                acme_pane_tab_drop: Some(drag_state.pane_id),
+                ..Default::default()
+            });
+        }
         let is_drag = drag_state.is_dragging
             || acme_handle_drag_exceeded_threshold(drag_state.start_position, position);
         if is_drag {
@@ -2304,7 +2320,9 @@ impl MouseHandler {
                 Ok(MouseEffect::state_changed())
             },
             MouseAction::ContinueAcmeHandleDrag { position } => {
-                Self::continue_acme_handle_drag(tab, position);
+                if tab.mouse_gesture_owner == Some(client_id) {
+                    Self::continue_acme_handle_drag(tab, position);
+                }
                 Ok(MouseEffect::default())
             },
             MouseAction::StopAcmeHandleDrag { position } => {

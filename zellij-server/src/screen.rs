@@ -167,6 +167,13 @@ enum AcmeTabBarHitTarget {
 pub enum NewTabPlacement {
     Append,
     AfterTabId(usize),
+    BeforeTabId(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AcmePaneDropTarget {
+    Tab(usize),
+    Gap(NewTabPlacement),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -6305,6 +6312,116 @@ impl Screen {
             .find_map(|segment| segment.drag_target_at(column))
     }
 
+    /// Resolve a pane drop against the displayed labels. Blank cells insert before the next
+    /// visible tab, or at the end if there is no tab to their right.
+    fn acme_pane_drop_target(
+        &self,
+        position: Position,
+        max_cols: usize,
+    ) -> Option<AcmePaneDropTarget> {
+        let column = position.column();
+        if !self.acme_tab_bar_enabled() || position.line() != 0 || column >= max_cols {
+            return None;
+        }
+        for segment in self.acme_tab_bar_segments(max_cols, None) {
+            if column < segment.square_start {
+                return Some(AcmePaneDropTarget::Gap(NewTabPlacement::BeforeTabId(
+                    segment.tab_id,
+                )));
+            }
+            if segment.drag_target_at(column).is_some() {
+                return Some(AcmePaneDropTarget::Tab(segment.tab_id));
+            }
+        }
+        Some(AcmePaneDropTarget::Gap(NewTabPlacement::Append))
+    }
+
+    /// Move the live pane, or move its whole tab in place if it already has a tab to itself.
+    fn drop_acme_pane_on_tab_bar(
+        &mut self,
+        pane_id: PaneId,
+        position: Position,
+        client_id: ClientId,
+    ) -> Result<bool> {
+        let max_cols = self.size_for_client(Some(client_id)).cols;
+        let Some(target) = self.acme_pane_drop_target(position, max_cols) else {
+            return Ok(false);
+        };
+        let source = self.get_active_tab(client_id)?;
+        let source_id = source.id;
+        let source_position = source.position;
+        if target == AcmePaneDropTarget::Tab(source_id)
+            || !source
+                .get_pane_with_id(pane_id)
+                .is_some_and(|pane| pane.selectable())
+        {
+            return Ok(false);
+        }
+        let is_last_tiled_pane = source.get_selectable_tiled_panes_count() == 1
+            && !source
+                .suppressed_stack_list_members()
+                .any(|(_, pane)| pane.selectable());
+        if is_last_tiled_pane && source.get_selectable_floating_panes_count() != 0 {
+            // Tabs need a tiled pane. Don't leave hidden floating panes behind in a tab that
+            // would be closed at the next render.
+            self.bus
+                .senders
+                .send_to_background_jobs(BackgroundJob::DisplayPaneError(
+                    vec![pane_id],
+                    "Move the floating panes before moving the last tiled pane".into(),
+                ))?;
+            return Ok(false);
+        }
+        match target {
+            AcmePaneDropTarget::Tab(target_id) => {
+                if self.tabs[&target_id].is_pending() {
+                    return Ok(false);
+                }
+                self.break_multiple_panes_to_tab_with_id(
+                    vec![pane_id],
+                    target_id,
+                    true,
+                    client_id,
+                )?;
+                let target = self
+                    .tabs
+                    .get_mut(&target_id)
+                    .context("drop target tab is gone")?;
+                if !target.has_pane_with_pid(&pane_id) {
+                    return Ok(false);
+                }
+                target.focus_pane_with_id(pane_id, false, false, client_id)?;
+                if self
+                    .tabs
+                    .get(&source_id)
+                    .is_some_and(|tab| !tab.has_selectable_panes())
+                {
+                    self.close_tab_by_id(source_id)?;
+                }
+            },
+            AcmePaneDropTarget::Gap(placement) if is_last_tiled_pane => {
+                let insertion = self.new_tab_position(placement);
+                // Removing the source from before the gap shifts the insertion point left.
+                let position = insertion - usize::from(source_position < insertion);
+                if position == source_position {
+                    return Ok(false);
+                }
+                self.move_tab_to_position(source_id, position);
+            },
+            AcmePaneDropTarget::Gap(placement) => {
+                self.break_multiple_panes_to_new_tab(
+                    vec![pane_id],
+                    self.configured_default_shell_action(),
+                    true,
+                    None,
+                    client_id,
+                    placement,
+                )?;
+            },
+        }
+        Ok(true)
+    }
+
     fn render_acme_tab_bar(&self, output: &mut Output) -> Result<()> {
         if !self.acme_tab_bar_enabled() {
             return Ok(());
@@ -7506,6 +7623,11 @@ impl Screen {
                 .map(|tab| tab.position.saturating_add(1))
                 .unwrap_or_else(|| self.tabs.len())
                 .min(self.tabs.len()),
+            NewTabPlacement::BeforeTabId(tab_id) => self
+                .tabs
+                .get(&tab_id)
+                .map(|tab| tab.position)
+                .unwrap_or_else(|| self.tabs.len()),
         }
     }
 
@@ -9849,6 +9971,7 @@ impl Screen {
         }
         Ok(())
     }
+    /// Move the given panes into a new tab at the requested position and return its stable ID.
     pub fn break_multiple_panes_to_new_tab(
         &mut self,
         pane_ids: Vec<PaneId>,
@@ -9856,6 +9979,7 @@ impl Screen {
         should_change_focus_to_new_tab: bool,
         new_tab_name: Option<String>,
         client_id: ClientId,
+        placement: NewTabPlacement,
     ) -> Result<usize> {
         let err_context = || "failed break multiple panes to a new tab".to_string();
 
@@ -9879,11 +10003,14 @@ impl Screen {
             self.default_layout.swap_tiled_layouts.clone(),
             self.default_layout.swap_floating_layouts.clone(),
         );
-        let new_tab_result = if should_change_focus_to_new_tab {
-            self.new_tab(tab_index, swap_layouts, None, Some(client_id))
-        } else {
-            self.new_tab(tab_index, swap_layouts, None, None)
-        };
+        let new_tab_result = self.new_tab_at_placement(
+            tab_index,
+            swap_layouts,
+            None,
+            should_change_focus_to_new_tab.then_some(client_id),
+            placement,
+            false,
+        );
         if let Err(e) = new_tab_result {
             self.return_panes_to_their_tabs(extracted_panes);
             return Err(e).with_context(err_context);
@@ -11027,7 +11154,13 @@ impl Screen {
                 mousebinds,
             )
         }) {
-            Ok(mouse_effect) => {
+            Ok(mut mouse_effect) => {
+                if let Some(pane_id) = mouse_effect.acme_pane_tab_drop {
+                    match self.drop_acme_pane_on_tab_bar(pane_id, event.position, client_id) {
+                        Ok(changed) => mouse_effect.state_changed |= changed,
+                        Err(e) => log::error!("Failed to drop pane on the tab bar: {e:#}"),
+                    }
+                }
                 let mut should_render = false;
                 if event.event_type == MouseEventType::Press && (event.left || event.middle || event.right) {
                     should_render |= self.acknowledge_focused_pane_attention(client_id);
@@ -11127,13 +11260,7 @@ impl Screen {
             .get(&client_id)
             .and_then(|mode_info| mode_info.base_mode)
             .unwrap_or_else(|| self.base_input_mode());
-        let default_shell = self.configured_default_shell.clone().map(|command| {
-            TerminalAction::RunCommand(RunCommand {
-                command,
-                use_terminal_title: true,
-                ..Default::default()
-            })
-        });
+        let default_shell = self.configured_default_shell_action();
         std::thread::spawn(move || {
             for action in actions {
                 if let Err(e) = crate::route::route_bound_mouse_action(
@@ -11148,6 +11275,18 @@ impl Screen {
             }
         });
     }
+
+    /// Return the session's configured shell override, leaving the default unchanged if unset.
+    fn configured_default_shell_action(&self) -> Option<TerminalAction> {
+        self.configured_default_shell.clone().map(|command| {
+            TerminalAction::RunCommand(RunCommand {
+                command,
+                use_terminal_title: true,
+                ..Default::default()
+            })
+        })
+    }
+
     pub fn toggle_pane_in_group(&mut self, client_id: ClientId) -> Result<()> {
         let err_context = "Can't add pane to group";
         let active_tab = self
@@ -16393,6 +16532,7 @@ pub(crate) fn screen_thread_main(
                     should_change_focus_to_new_tab,
                     new_tab_name,
                     client_id,
+                    NewTabPlacement::Append,
                 ) {
                     Ok(tab_id) => {
                         completion_tx

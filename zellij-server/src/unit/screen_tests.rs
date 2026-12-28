@@ -1252,6 +1252,187 @@ fn acme_tab_square_click_without_drag_still_switches_tabs() {
     );
 }
 
+fn add_second_tiled_pane_for_acme_drag(screen: &mut Screen) -> PaneId {
+    let pane_id = PaneId::Terminal(42);
+    screen
+        .get_active_tab_mut(1)
+        .unwrap()
+        .new_pane(
+            pane_id,
+            None,
+            None,
+            false,
+            true,
+            NewPanePlacement::default(),
+            Some(1),
+            None,
+        )
+        .unwrap();
+    pane_id
+}
+
+#[test]
+fn acme_pane_drop_on_tab_name_moves_and_focuses_the_grabbed_pane() {
+    let size = Size { cols: 80, rows: 20 };
+    let mut screen = create_named_acme_tab_bar_screen(size, &["A", "B", "C"]);
+    screen.go_to_tab(1, 1).unwrap();
+    let other_pane_id = add_second_tiled_pane_for_acme_drag(&mut screen);
+    let grabbed_pane_id = PaneId::Terminal(1);
+    let drop_at = position_on_tab_bar(screen.acme_tab_bar_segments(size.cols, None)[2].name_start);
+
+    screen.handle_mouse_event(MouseEvent::new_left_press_event(Position::new(1, 1)), 1);
+    screen.handle_mouse_event(MouseEvent::new_left_motion_event(drop_at), 1);
+    assert_eq!(screen.get_active_tab(1).unwrap().id, 0);
+    assert!(screen.tabs[&0].has_pane_with_pid(&grabbed_pane_id));
+    screen.handle_mouse_event(MouseEvent::new_left_release_event(drop_at), 1);
+
+    assert_eq!(tab_ids_by_position(&screen), vec![0, 1, 2]);
+    assert!(screen.tabs[&0].has_pane_with_pid(&other_pane_id));
+    assert!(!screen.tabs[&0].has_pane_with_pid(&grabbed_pane_id));
+    assert!(screen.tabs[&2].has_pane_with_pid(&grabbed_pane_id));
+    assert_eq!(screen.get_active_tab(1).unwrap().id, 2);
+    assert_eq!(screen.get_active_pane_id(&1), Some(grabbed_pane_id));
+}
+
+#[test]
+fn acme_pane_drop_on_tab_square_closes_the_emptied_tab_without_closing_the_pane() {
+    let size = Size { cols: 80, rows: 20 };
+    let mut screen = create_named_acme_tab_bar_screen(size, &["A", "B"]);
+    screen.go_to_tab(1, 1).unwrap();
+    let (to_pty, pty_receiver): ChannelWithContext<PtyInstruction> = channels::unbounded();
+    screen.bus.senders.to_pty = Some(SenderWithContext::new(to_pty));
+    let drop_at =
+        position_on_tab_bar(screen.acme_tab_bar_segments(size.cols, None)[1].square_start);
+
+    screen.handle_mouse_event(MouseEvent::new_left_press_event(Position::new(1, 1)), 1);
+    screen.handle_mouse_event(MouseEvent::new_left_release_event(drop_at), 1);
+
+    assert_eq!(tab_ids_by_position(&screen), vec![1]);
+    assert_eq!(screen.get_active_pane_id(&1), Some(PaneId::Terminal(1)));
+    let closed_panes = pty_receiver
+        .try_iter()
+        .find_map(|(instruction, _)| match instruction {
+            PtyInstruction::CloseTab(pane_ids) => Some(pane_ids),
+            _ => None,
+        });
+    assert_eq!(closed_panes, Some(vec![]));
+}
+
+#[test]
+fn acme_pane_drop_in_a_tab_gap_creates_a_tab_at_the_gap() {
+    let size = Size { cols: 80, rows: 20 };
+    let mut screen = create_named_acme_tab_bar_screen(size, &["A", "B"]);
+    screen.go_to_tab(1, 1).unwrap();
+    let other_pane_id = add_second_tiled_pane_for_acme_drag(&mut screen);
+    let (to_plugin, plugin_receiver): ChannelWithContext<PluginInstruction> = channels::unbounded();
+    screen.bus.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
+    let drop_at = position_on_tab_bar(screen.acme_tab_bar_segments(size.cols, None)[0].name_end);
+
+    screen.handle_mouse_event(MouseEvent::new_left_press_event(Position::new(1, 1)), 1);
+    screen.handle_mouse_event(MouseEvent::new_left_release_event(drop_at), 1);
+
+    let (layout, floating_layout, new_tab_id, focus) = plugin_receiver
+        .try_iter()
+        .find_map(|(instruction, _)| match instruction {
+            PluginInstruction::NewTab(_, _, layout, floating, tab_id, _, _, focus, ..) => {
+                Some((layout.unwrap(), floating, tab_id, focus))
+            },
+            _ => None,
+        })
+        .expect("drop should request a layout for the new tab");
+    screen
+        .apply_layout(
+            layout,
+            floating_layout,
+            vec![],
+            vec![],
+            HashMap::new(),
+            new_tab_id,
+            focus,
+            (1, false),
+            None,
+        )
+        .unwrap();
+    assert_eq!(tab_ids_by_position(&screen), vec![0, new_tab_id, 1]);
+    assert!(screen.tabs[&0].has_pane_with_pid(&other_pane_id));
+    assert!(!screen.tabs[&0].has_pane_with_pid(&PaneId::Terminal(1)));
+    assert_eq!(screen.get_active_tab(1).unwrap().id, new_tab_id);
+    assert_eq!(screen.get_active_pane_id(&1), Some(PaneId::Terminal(1)));
+}
+
+#[test]
+fn acme_pane_drop_in_blank_space_reorders_a_single_pane_tab_in_place() {
+    let size = Size { cols: 80, rows: 20 };
+    let mut screen = create_named_acme_tab_bar_screen(size, &["A", "B", "C"]);
+    screen.go_to_tab(2, 1).unwrap();
+    let square = Position::new(1, 1);
+
+    screen.handle_mouse_event(MouseEvent::new_left_press_event(square), 1);
+    screen.handle_mouse_event(
+        MouseEvent::new_left_release_event(position_on_tab_bar(0)),
+        1,
+    );
+    assert_eq!(tab_ids_by_position(&screen), vec![1, 0, 2]);
+
+    screen.handle_mouse_event(MouseEvent::new_left_press_event(square), 1);
+    screen.handle_mouse_event(
+        MouseEvent::new_left_release_event(position_on_tab_bar(79)),
+        1,
+    );
+    assert_eq!(tab_ids_by_position(&screen), vec![0, 2, 1]);
+    assert_eq!(screen.get_active_tab(1).unwrap().name, "B");
+    assert_eq!(screen.get_active_pane_id(&1), Some(PaneId::Terminal(2)));
+}
+
+#[test]
+fn acme_pane_drop_does_not_strand_hidden_floating_panes() {
+    let size = Size { cols: 80, rows: 20 };
+    let mut screen = create_named_acme_tab_bar_screen(size, &["A", "B"]);
+    screen.go_to_tab(1, 1).unwrap();
+    let floating_pane = PaneId::Terminal(42);
+    let source = screen.get_active_tab_mut(1).unwrap();
+    source
+        .new_pane(
+            floating_pane,
+            None,
+            None,
+            false,
+            true,
+            NewPanePlacement::Floating(None),
+            Some(1),
+            None,
+        )
+        .unwrap();
+    source.hide_floating_panes();
+    assert_eq!(source.get_selectable_floating_panes_count(), 1);
+    let drop_at = position_on_tab_bar(screen.acme_tab_bar_segments(size.cols, None)[1].name_start);
+
+    screen.handle_mouse_event(MouseEvent::new_left_press_event(Position::new(1, 1)), 1);
+    screen.handle_mouse_event(MouseEvent::new_left_release_event(drop_at), 1);
+
+    assert_eq!(tab_ids_by_position(&screen), vec![0, 1]);
+    assert_eq!(screen.get_active_tab(1).unwrap().id, 0);
+    assert!(screen.tabs[&0].has_pane_with_pid(&floating_pane));
+    assert!(screen.tabs[&0].has_pane_with_pid(&PaneId::Terminal(1)));
+}
+
+#[test]
+fn acme_pane_drop_on_its_own_tab_leaves_the_pane_and_ends_the_gesture() {
+    let size = Size { cols: 80, rows: 20 };
+    let mut screen = create_named_acme_tab_bar_screen(size, &["A", "B"]);
+    screen.go_to_tab(1, 1).unwrap();
+    screen.handle_mouse_event(MouseEvent::new_left_press_event(Position::new(1, 1)), 1);
+    screen.handle_mouse_event(
+        MouseEvent::new_left_release_event(position_on_tab_bar(1)),
+        1,
+    );
+
+    assert_eq!(tab_ids_by_position(&screen), vec![0, 1]);
+    assert_eq!(screen.get_active_tab(1).unwrap().id, 0);
+    assert_eq!(screen.get_active_pane_id(&1), Some(PaneId::Terminal(1)));
+    assert!(!screen.get_active_tab(1).unwrap().mouse_gesture_is_held());
+}
+
 #[test]
 fn new_tab_after_tab_id_inserts_after_target() {
     let size = Size { cols: 80, rows: 20 };
