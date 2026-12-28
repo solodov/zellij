@@ -148,11 +148,11 @@ fn running_a_saved_command_starts_clean_and_marks_the_shell_spawn() {
 }
 
 #[test]
-fn force_run_starts_commands_clean_but_preserves_plain_shell_history() {
+fn force_run_starts_commands_in_a_shell_without_replaying_their_history() {
     let mut zellij = TestRunner::new(TERMINAL_SIZE)
-        .with_config("session_serialization true\nserialize_pane_viewport true\ndisable_session_metadata false")
+        .with_config("session_serialization true\nserialize_pane_viewport true\ndisable_session_metadata false\ndefault_shell \"/configured-shell\"")
         .with_layout(LayoutInfo::Stringified(
-            r#"layout { pane; pane command="restored-command"; }"#.to_owned(),
+            r#"layout { pane; pane command="restored-command" cwd="/restore-workspace" { args "two words"; }; }"#.to_owned(),
         ))
         .start();
     let is_saved_command = |action| match action {
@@ -181,11 +181,26 @@ fn force_run_starts_commands_clean_but_preserves_plain_shell_history() {
     let panes = [zellij.expect_pty_spawn(), zellij.expect_pty_spawn()];
     let command = panes
         .iter()
-        .find(|pane| is_saved_command(pane.terminal_action()))
+        .find(|pane| pane.env_var("ZELLIJ_PANE_RESURRECTED").as_deref() == Some("1"))
         .expect("the saved command should be started without waiting for Enter");
     for pane in &panes {
         let expected = (pane.terminal_id() == command.terminal_id()).then_some("1");
         assert_eq!(pane.env_var("ZELLIJ_PANE_RESURRECTED").as_deref(), expected);
+    }
+    if cfg!(unix) {
+        assert!(matches!(
+            command.terminal_action(),
+            Some(TerminalAction::RunCommand(shell))
+                if shell.command == Path::new("/configured-shell")
+                    && shell.cwd.as_deref() == Some(Path::new("/restore-workspace"))
+                    && !shell.hold_on_close
+        ));
+        command.output(PROMPT);
+        command.wait_for_stdin("the shell starts the saved command without Enter", |stdin| {
+            stdin.ends_with(b"restored-command 'two words'\n")
+        });
+    } else {
+        assert!(is_saved_command(command.terminal_action()));
     }
     command.output(b"FRESH_APP_OUTPUT\r\n");
     zellij.wait_until("only the shell replays saved output", |grid| {
@@ -281,9 +296,18 @@ fn terminal_ids_survive_resurrection_without_reusing_closed_ids() {
             .find(|pane| pane.terminal_id() == saved_ids[Path::new("restored-command")])
             .unwrap();
         if force_run {
-            for pane in &restored {
-                let command = command_name(pane.terminal_action()).expect("command auto-started");
-                assert_eq!(pane.terminal_id(), saved_ids[&command]);
+            for (command, id) in &saved_ids {
+                let pane = restored.iter().find(|pane| pane.terminal_id() == *id).unwrap();
+                assert_eq!(pane.env_var("ZELLIJ_PANE_RESURRECTED").as_deref(), Some("1"));
+                if cfg!(unix) {
+                    pane.output(PROMPT);
+                    let expected_input = format!("{}\n", command.display());
+                    pane.wait_for_stdin("the command reached its original pane", |stdin| {
+                        stdin.ends_with(expected_input.as_bytes())
+                    });
+                } else {
+                    assert_eq!(command_name(pane.terminal_action()).as_ref(), Some(command));
+                }
             }
             foreground.output(b"FORCE_RUN_STARTED\r\n");
             zellij.wait_until("the restored command is running", |grid| {

@@ -741,14 +741,8 @@ pub(crate) fn pty_thread_main(mut pty: Pty, layout: Box<Layout>, session_id: Str
                 completion_tx,
             } => {
                 let err_context = || format!("failed to run command in shell for pane {:?}", pane_id);
-                // Run the user's shell as the foreground process so job control stays shell-owned.
-                let shell_command = RunCommand {
-                    command: shell.unwrap_or_else(|| get_default_shell()),
-                    hold_on_close: false,
-                    hold_on_start: false,
-                    cwd: command.cwd.clone(),
-                    ..Default::default()
-                };
+                let shell_command =
+                    shell_for_run_command(shell.unwrap_or_else(get_default_shell), &command);
                 let command_input = shell_input_for_run_command(&command);
 
                 match pty
@@ -1661,6 +1655,12 @@ impl Pty {
             }
             match reader_result {
                 Ok(reader) => {
+                    let startup_input = run_command
+                        .as_ref()
+                        .filter(|command| auto_restore_in_shell(restored, command))
+                        .map(|command| PtyWriteInstruction::Write(
+                            shell_input_for_run_command(command), terminal_id, None,
+                        ));
                     let activity_flag =
                         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let terminal_bytes = async_runtime().spawn({
@@ -1674,7 +1674,7 @@ impl Pty {
                                 senders,
                                 debug_to_file,
                                 activity_flag,
-                                None,
+                                startup_input,
                             )
                             .listen()
                             .await
@@ -1949,7 +1949,8 @@ impl Pty {
         match run_instruction {
             Some(Run::Command(mut command)) => {
                 let starts_held = command.hold_on_start;
-                let hold_on_close = command.hold_on_close;
+                let in_shell = auto_restore_in_shell(restored, &command);
+                let hold_on_close = command.hold_on_close && !in_shell;
                 let quit_cb = Box::new({
                     let senders = self.bus.senders.clone();
                     move |pane_id, exit_status, command| {
@@ -1984,12 +1985,20 @@ impl Pty {
                         }
                     }
                 });
-                if command.cwd.is_none() {
-                    if let TerminalAction::RunCommand(cmd) = default_shell {
-                        command.cwd = cmd.cwd;
-                    }
-                }
-                let cmd = TerminalAction::RunCommand(command.clone());
+                let shell = match default_shell {
+                    TerminalAction::RunCommand(shell) => {
+                        if command.cwd.is_none() {
+                            command.cwd = shell.cwd;
+                        }
+                        shell.command
+                    },
+                    _ => default_shell_from(&self.pane_env),
+                };
+                let cmd = TerminalAction::RunCommand(if in_shell {
+                    shell_for_run_command(shell, &command)
+                } else {
+                    command.clone()
+                });
                 if starts_held {
                     // we don't actually open a terminal in this case, just wait for the user to run it
                     match self
@@ -2956,6 +2965,22 @@ fn reap_text_plumber(mut process: Child) {
             log::error!("text-plumber failed: {}", e);
         }
     });
+}
+
+/// Run auto-restored commands like manual restores on Unix. Plugin panes keep their lifecycle.
+fn auto_restore_in_shell(restored: bool, command: &RunCommand) -> bool {
+    cfg!(unix) && restored && !command.hold_on_start && command.originating_plugin.is_none()
+}
+
+/// Keep the shell in charge of job control so Ctrl-Z returns to a prompt and fg can resume.
+fn shell_for_run_command(shell: PathBuf, command: &RunCommand) -> RunCommand {
+    RunCommand {
+        command: shell,
+        cwd: command.cwd.clone(),
+        hold_on_close: false,
+        hold_on_start: false,
+        ..Default::default()
+    }
 }
 
 /// Build the input line used to run a serialized command inside an interactive shell.
