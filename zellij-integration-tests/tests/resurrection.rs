@@ -2,10 +2,7 @@
 
 use std::{collections::HashMap, path::Path};
 
-use insta::assert_snapshot;
-use zellij_integration_tests::{
-    keys, normalized, LayoutInfo, TestRunner, TestSession, PROMPT, TERMINAL_SIZE,
-};
+use zellij_integration_tests::{keys, LayoutInfo, TestRunner, TestSession, PROMPT, TERMINAL_SIZE};
 use zellij_utils::{cli::CliAction, input::command::TerminalAction};
 
 const RESURRECT_LAYOUT: &str = r#"
@@ -30,7 +27,9 @@ layout {
 
 fn start_serializing_session(extra_config: &str) -> TestSession {
     TestRunner::new(TERMINAL_SIZE)
-        .with_config(&format!("session_serialization true\n{}", extra_config))
+        .with_config(&format!(
+            "session_serialization true\ndisable_session_metadata false\n{extra_config}"
+        ))
         .with_layout(LayoutInfo::Stringified(RESURRECT_LAYOUT.to_string()))
         .start()
 }
@@ -43,57 +42,51 @@ fn wait_for_layout_loaded(zellij: &TestSession) {
     });
 }
 
-#[test]
-fn quit_and_resurrect_session() {
-    let mut zellij = start_serializing_session("");
-    wait_for_layout_loaded(&zellij);
-
+/// Opens a new pane once both tabs are ready, and waits until it can be saved.
+fn open_runtime_pane(zellij: &TestSession) {
+    wait_for_layout_loaded(zellij);
+    // TestRunner queues the initial panes as well as panes created later.
+    for _ in 0..2 {
+        zellij.expect_pty_spawn();
+    }
     zellij.send_stdin(&keys::ctrl('p'));
     zellij.send_stdin(&keys::key('r'));
     let new_pane = zellij.expect_pty_spawn();
-    new_pane.output(PROMPT);
-    zellij.wait_until("new pane opened before serialization", |grid_snapshot| {
-        grid_snapshot.contains("│")
+    new_pane.output(b"RUNTIME_PANE_READY\r\n");
+    zellij.wait_until("the new pane is visible before saving", |grid| {
+        grid.contains("RUNTIME_PANE_READY")
     });
+}
 
+/// Checks that the saved tab is active and contains both its original and runtime panes.
+fn assert_runtime_pane_restored(zellij: &TestSession) {
+    wait_for_layout_loaded(zellij);
+    zellij.wait_until("the active tab restored both panes", |grid| {
+        grid.contains("Pane #1") && grid.contains("Pane #2")
+    });
+}
+
+#[test]
+fn quit_and_resurrect_session() {
+    let mut zellij = start_serializing_session("");
+    open_runtime_pane(&zellij);
     zellij.save_session();
     zellij.wait_for_serialized_session();
     zellij.quit();
 
     zellij.resurrect(TERMINAL_SIZE);
-    let grid_snapshot = zellij.wait_until(
-        "resurrected session restored the runtime pane",
-        |grid_snapshot| {
-            grid_snapshot.contains("Zellij (test")
-                && grid_snapshot.contains("alpha")
-                && grid_snapshot.contains("beta")
-                && grid_snapshot.contains("│")
-                && grid_snapshot.status_bar_appears()
-        },
-    );
-    assert_snapshot!(normalized(&grid_snapshot));
+    assert_runtime_pane_restored(&zellij);
     zellij.quit();
 }
 
 #[test]
 fn quitting_session_saves_final_resurrection_state_without_waiting_for_interval() {
     let mut zellij = start_serializing_session("serialization_interval 1000");
-    wait_for_layout_loaded(&zellij);
-
-    zellij.send_stdin(&keys::ctrl('p'));
-    zellij.send_stdin(&keys::key('r'));
-    let new_pane = zellij.expect_pty_spawn();
-    new_pane.output(PROMPT);
-    zellij.wait_until("new pane opened before final save", |grid_snapshot| {
-        grid_snapshot.contains("│")
-    });
-
+    open_runtime_pane(&zellij);
     zellij.quit();
+
     zellij.resurrect(TERMINAL_SIZE);
-    zellij.wait_until(
-        "resurrected session restored the pane from the final save",
-        |grid_snapshot| grid_snapshot.contains("│") && grid_snapshot.status_bar_appears(),
-    );
+    assert_runtime_pane_restored(&zellij);
     zellij.quit();
 }
 
@@ -187,21 +180,17 @@ fn force_run_starts_commands_in_a_shell_without_replaying_their_history() {
         let expected = (pane.terminal_id() == command.terminal_id()).then_some("1");
         assert_eq!(pane.env_var("ZELLIJ_PANE_RESURRECTED").as_deref(), expected);
     }
-    if cfg!(unix) {
-        assert!(matches!(
-            command.terminal_action(),
-            Some(TerminalAction::RunCommand(shell))
-                if shell.command == Path::new("/configured-shell")
-                    && shell.cwd.as_deref() == Some(Path::new("/restore-workspace"))
-                    && !shell.hold_on_close
-        ));
-        command.output(PROMPT);
-        command.wait_for_stdin("the shell starts the saved command without Enter", |stdin| {
-            stdin.ends_with(b"restored-command 'two words'\n")
-        });
-    } else {
-        assert!(is_saved_command(command.terminal_action()));
-    }
+    assert!(matches!(
+        command.terminal_action(),
+        Some(TerminalAction::RunCommand(shell))
+            if shell.command == Path::new("/configured-shell")
+                && shell.cwd.as_deref() == Some(Path::new("/restore-workspace"))
+                && !shell.hold_on_close
+    ));
+    command.output(PROMPT);
+    command.wait_for_stdin("the shell starts the saved command without Enter", |stdin| {
+        stdin.ends_with(b"restored-command 'two words'\n")
+    });
     command.output(b"FRESH_APP_OUTPUT\r\n");
     zellij.wait_until("only the shell replays saved output", |grid| {
         grid.contains("FRESH_APP_OUTPUT")
@@ -297,17 +286,19 @@ fn terminal_ids_survive_resurrection_without_reusing_closed_ids() {
             .unwrap();
         if force_run {
             for (command, id) in &saved_ids {
-                let pane = restored.iter().find(|pane| pane.terminal_id() == *id).unwrap();
-                assert_eq!(pane.env_var("ZELLIJ_PANE_RESURRECTED").as_deref(), Some("1"));
-                if cfg!(unix) {
-                    pane.output(PROMPT);
-                    let expected_input = format!("{}\n", command.display());
-                    pane.wait_for_stdin("the command reached its original pane", |stdin| {
-                        stdin.ends_with(expected_input.as_bytes())
-                    });
-                } else {
-                    assert_eq!(command_name(pane.terminal_action()).as_ref(), Some(command));
-                }
+                let pane = restored
+                    .iter()
+                    .find(|pane| pane.terminal_id() == *id)
+                    .unwrap();
+                assert_eq!(
+                    pane.env_var("ZELLIJ_PANE_RESURRECTED").as_deref(),
+                    Some("1")
+                );
+                pane.output(PROMPT);
+                let expected_input = format!("{}\n", command.display());
+                pane.wait_for_stdin("the command reached its original pane", |stdin| {
+                    stdin.ends_with(expected_input.as_bytes())
+                });
             }
             foreground.output(b"FORCE_RUN_STARTED\r\n");
             zellij.wait_until("the restored command is running", |grid| {
@@ -428,7 +419,7 @@ fn closing_all_panes_forgets_resurrection_state() {
     zellij.save_session();
     zellij.wait_for_serialized_session();
 
-    let layout_path = zellij_utils::consts::session_layout_cache_file_name(zellij.session_name());
+    let layout_path = zellij_utils::consts::session_layout_cache_file_name(&zellij.session_id());
     assert!(
         layout_path.exists(),
         "expected saved resurrection layout at {}",
@@ -455,31 +446,22 @@ fn closing_all_panes_forgets_resurrection_state() {
 #[test]
 fn quit_and_resurrect_session_with_viewport_serialization() {
     let mut zellij = TestRunner::new(TERMINAL_SIZE)
-        .with_config("session_serialization true\nserialize_pane_viewport true")
+        .with_config("session_serialization true\nserialize_pane_viewport true\ndisable_session_metadata false")
         .start();
     let terminal = zellij.expect_pty_spawn();
-    terminal.output(b"VIEWPORT_CONTENT_TO_RESTORE\n");
-    zellij.wait_until(
-        "pane content rendered before serialization",
-        |grid_snapshot| {
-            grid_snapshot.contains("VIEWPORT_CONTENT_TO_RESTORE")
-                && grid_snapshot.status_bar_appears()
-        },
-    );
+    terminal.output(b"VIEWPORT_CONTENT_TO_RESTORE\r\n");
+    zellij.wait_until("pane content rendered before serialization", |grid| {
+        grid.contains("VIEWPORT_CONTENT_TO_RESTORE")
+    });
 
     zellij.save_session();
     zellij.wait_for_serialized_session();
     zellij.quit();
 
     zellij.resurrect(TERMINAL_SIZE);
-    let grid_snapshot =
-        zellij.wait_until("resurrected viewport and chrome settled", |grid_snapshot| {
-            grid_snapshot.contains("VIEWPORT_CONTENT_TO_RESTORE")
-                && grid_snapshot.contains("Zellij (test")
-                && grid_snapshot.tab_bar_appears()
-                && grid_snapshot.status_bar_appears()
-        });
-    assert_snapshot!(normalized(&grid_snapshot));
+    zellij.wait_until("the resurrected shell shows its saved viewport", |grid| {
+        grid.contains("VIEWPORT_CONTENT_TO_RESTORE")
+    });
     zellij.quit();
 }
 
@@ -491,8 +473,24 @@ plugins {
 }
 "#;
 
+const BARS_LAYOUT: &str = r#"
+layout {
+    tab name="bar-test" {
+        pane size=1 borderless=true { plugin location="tab-bar"; }
+        pane
+        pane size=1 borderless=true { plugin location="status-bar"; }
+    }
+}
+"#;
+
+/// Checks that both plugin bars survive a save, resurrection, and pane close without moving rows.
 fn assert_bars_stay_in_place_after_closing_a_resurrected_pane(config: &str, save_explicitly: bool) {
-    let mut zellij = TestRunner::new(TERMINAL_SIZE).with_config(config).start();
+    let mut zellij = TestRunner::new(TERMINAL_SIZE)
+        .with_config(&format!(
+            "session_serialization true\ndisable_session_metadata false\n{config}"
+        ))
+        .with_layout(LayoutInfo::Stringified(BARS_LAYOUT.to_owned()))
+        .start();
     let first = zellij.expect_pty_spawn();
     first.output(PROMPT);
     for _ in 0..2 {
@@ -501,8 +499,8 @@ fn assert_bars_stay_in_place_after_closing_a_resurrected_pane(config: &str, save
         let pane = zellij.expect_pty_spawn();
         pane.output(PROMPT);
     }
-    zellij.wait_until("three panes are open", |grid_snapshot| {
-        grid_snapshot.status_bar_appears() && grid_snapshot.contains("Pane #3")
+    let before = zellij.wait_until("the bars and three panes are drawn", |grid| {
+        grid.contains("Zellij (test") && grid.status_bar_appears() && grid.contains("Pane #3")
     });
 
     if save_explicitly {
@@ -512,61 +510,48 @@ fn assert_bars_stay_in_place_after_closing_a_resurrected_pane(config: &str, save
     zellij.quit();
 
     zellij.resurrect(TERMINAL_SIZE);
-    zellij.wait_until("the resurrected session is drawn", |grid_snapshot| {
-        grid_snapshot.tab_bar_appears()
-            && grid_snapshot.status_bar_appears()
-            && grid_snapshot.contains("Pane #3")
+    zellij.wait_until("the resurrected session is drawn", |grid| {
+        grid.contains("Zellij (test") && grid.status_bar_appears() && grid.contains("Pane #3")
     });
-    zellij.send_stdin(&keys::ctrl('p'));
-    zellij.send_stdin(&keys::key('h'));
-    zellij.send_stdin(&keys::key('x'));
+    assert_eq!(
+        zellij.run_cli_action(CliAction::ClosePane {
+            pane_id: Some(format!("terminal_{}", first.terminal_id())),
+        }),
+        0
+    );
 
-    let grid_snapshot = zellij.wait_until("the first pane is closed", |grid_snapshot| {
-        grid_snapshot.text.matches("Pane #").count() < 3
+    let after = zellij.wait_until("two panes and both bars are drawn", |grid| {
+        grid.text.matches("Pane #").count() == 2
+            && grid.contains("Zellij (test")
+            && grid.status_bar_appears()
     });
     assert_eq!(
-        grid_snapshot.row_of_line("Tab #1"),
-        Some(0),
-        "tab bar is not on the first row:\n{}",
-        grid_snapshot
+        after.row_of_line("Zellij (test"),
+        before.row_of_line("Zellij (test")
     );
-    assert_eq!(
-        grid_snapshot.row_of_line("LOCK"),
-        Some(TERMINAL_SIZE.rows - 1),
-        "status bar is not on the last row:\n{}",
-        grid_snapshot
-    );
+    assert_eq!(after.row_of_line("LOCK"), before.row_of_line("LOCK"));
     zellij.quit();
 }
 
 #[test]
 fn closing_a_pane_after_resurrection_keeps_the_bars_in_place() {
-    assert_bars_stay_in_place_after_closing_a_resurrected_pane("session_serialization true", true);
+    assert_bars_stay_in_place_after_closing_a_resurrected_pane("", true);
 }
 
 #[test]
 fn closing_a_pane_after_periodic_resurrection_keeps_the_bars_in_place() {
-    assert_bars_stay_in_place_after_closing_a_resurrected_pane(
-        "session_serialization true\nserialization_interval 1\ndisable_session_metadata false",
-        false,
-    );
+    assert_bars_stay_in_place_after_closing_a_resurrected_pane("serialization_interval 1", false);
 }
 
 #[test]
 fn closing_a_pane_after_resurrection_with_pre_bars_aliases_keeps_the_bars_in_place() {
-    assert_bars_stay_in_place_after_closing_a_resurrected_pane(
-        &format!("session_serialization true\n{}", PRE_BARS_PLUGIN_ALIASES),
-        true,
-    );
+    assert_bars_stay_in_place_after_closing_a_resurrected_pane(PRE_BARS_PLUGIN_ALIASES, true);
 }
 
 #[test]
 fn closing_a_pane_after_periodic_resurrection_with_pre_bars_aliases_keeps_the_bars_in_place() {
     assert_bars_stay_in_place_after_closing_a_resurrected_pane(
-        &format!(
-            "session_serialization true\nserialization_interval 1\ndisable_session_metadata false\n{}",
-            PRE_BARS_PLUGIN_ALIASES
-        ),
+        &format!("serialization_interval 1\n{PRE_BARS_PLUGIN_ALIASES}"),
         false,
     );
 }

@@ -5268,12 +5268,13 @@ impl Screen {
             .len()
     }
 
-    fn end_session(&mut self) {
+    /// Ends the whole session after saving its layout, unlike a forced shutdown.
+    fn end_session(&mut self, client_id: ClientId) {
         self.end_event_subscriptions();
         let _ = self
             .bus
             .senders
-            .send_to_server(ServerInstruction::KillSession);
+            .send_to_server(ServerInstruction::QuitSession(client_id));
     }
 
     pub fn confirm_quit(&mut self, client_id: ClientId) {
@@ -5288,7 +5289,7 @@ impl Screen {
         match self.on_quit {
             OnQuit::AskQuit => self.open_close_prompt(client_id, CLOSE_QUIT),
             OnQuit::AskDetach => self.open_close_prompt(client_id, CLOSE_DETACH),
-            OnQuit::Quit => self.end_session(),
+            OnQuit::Quit => self.end_session(client_id),
             OnQuit::Detach => self.detach_client(client_id),
         }
     }
@@ -5326,7 +5327,7 @@ impl Screen {
         }
         match outcome {
             CloseOutcome::Detach => self.detach_client(client_id),
-            CloseOutcome::Quit => self.end_session(),
+            CloseOutcome::Quit => self.end_session(client_id),
             CloseOutcome::Cancel => {},
         }
     }

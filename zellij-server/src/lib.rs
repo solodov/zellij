@@ -136,6 +136,7 @@ pub enum ServerInstruction {
     ClientExit(ClientId, Option<NotificationEnd>),
     RemoveClient(ClientId),
     Error(String),
+    QuitSession(ClientId),
     KillSession,
     DetachSession(Vec<ClientId>, Option<NotificationEnd>),
     AttachClient(
@@ -268,7 +269,9 @@ impl From<&ServerInstruction> for ServerContext {
             ServerInstruction::ClientExit(..) => ServerContext::ClientExit,
             ServerInstruction::RemoveClient(..) => ServerContext::RemoveClient,
             ServerInstruction::Error(_) => ServerContext::Error,
-            ServerInstruction::KillSession => ServerContext::KillSession,
+            ServerInstruction::QuitSession(_) | ServerInstruction::KillSession => {
+                ServerContext::KillSession
+            },
             ServerInstruction::DetachSession(..) => ServerContext::DetachSession,
             ServerInstruction::AttachClient(..) => ServerContext::AttachClient,
             ServerInstruction::AttachWatcherClient(..) => ServerContext::AttachClient,
@@ -1644,7 +1647,7 @@ macro_rules! send_to_client {
     };
 }
 
-/// Saves one final resurrection snapshot before an explicit last-client quit exits the server.
+/// Saves one final resurrection snapshot before a graceful session shutdown.
 fn save_session_before_exit(
     session_data: &Arc<RwLock<Option<SessionMetaData>>>,
     client_id: ClientId,
@@ -4801,7 +4804,11 @@ pub fn start_server_impl(
                 );
                 remove_client!(client_id, os_input, session_state, session_data);
             },
-            ServerInstruction::KillSession => {
+            ServerInstruction::QuitSession(_) | ServerInstruction::KillSession => {
+                // A user quit keeps the latest layout. Forced teardown may be discarding it.
+                if let ServerInstruction::QuitSession(client_id) = instruction {
+                    save_session_before_exit(&session_data, client_id);
+                }
                 let client_ids = session_state.read().unwrap().client_ids();
                 for client_id in client_ids {
                     let _ = os_input.send_to_client(

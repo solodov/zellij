@@ -19722,7 +19722,7 @@ mod close_dialogue {
     #[derive(Debug, PartialEq, Eq)]
     enum Seen {
         Detached(Vec<ClientId>),
-        Killed,
+        Quit(ClientId),
         Exited(ClientId),
     }
 
@@ -19733,7 +19733,7 @@ mod close_dialogue {
                 ServerInstruction::DetachSession(client_ids, _) => {
                     seen.push(Seen::Detached(client_ids))
                 },
-                ServerInstruction::KillSession => seen.push(Seen::Killed),
+                ServerInstruction::QuitSession(client_id) => seen.push(Seen::Quit(client_id)),
                 ServerInstruction::ClientExit(client_id, _) => seen.push(Seen::Exited(client_id)),
                 _ => {},
             }
@@ -19834,7 +19834,7 @@ mod close_dialogue {
         let caller = open(&mut h);
         h.screen
             .close_dialogue_answer(1, caller.request_id, choice("quit"));
-        assert_eq!(seen(&h.server_receiver), vec![Seen::Killed]);
+        assert_eq!(seen(&h.server_receiver), vec![Seen::Quit(1)]);
     }
 
     #[test]
@@ -19904,7 +19904,7 @@ mod close_dialogue {
         assert!(seen(&h.server_receiver).is_empty());
         h.screen
             .close_dialogue_answer(1, caller.request_id, choice("quit"));
-        assert_eq!(seen(&h.server_receiver), vec![Seen::Killed]);
+        assert_eq!(seen(&h.server_receiver), vec![Seen::Quit(1)]);
     }
 
     #[test]
@@ -19940,7 +19940,7 @@ mod close_dialogue {
         assert!(!h.screen.has_close_prompt(1));
         assert_eq!(
             seen(&h.server_receiver),
-            vec![Seen::Detached(vec![1]), Seen::Killed]
+            vec![Seen::Detached(vec![1]), Seen::Quit(1)]
         );
     }
 
