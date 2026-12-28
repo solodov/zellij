@@ -50,16 +50,20 @@ const PANE_ID_ENV_VAR: &str = "ZELLIJ_PANE_ID";
 const PANE_RESURRECTED_ENV_VAR: &str = "ZELLIJ_PANE_RESURRECTED";
 
 /// Builds the environment overrides for one spawn, including its Zellij-provided markers.
-fn pane_spawn_env(pane_env: &PaneEnv, origin_pane_id: Option<PaneId>, resurrected: bool) -> PaneEnv {
+fn pane_spawn_env(
+    pane_env: &PaneEnv,
+    origin_pane_id: Option<PaneId>,
+    spawn_restored_command: bool,
+) -> PaneEnv {
     let mut pane_env = pane_env.clone();
     pane_env.insert(
         ORIGIN_PANE_ID_ENV_VAR.to_owned(),
         origin_pane_id.map(|id| id.to_string()),
     );
-    // A nested Zellij server can inherit this marker from the shell that starts it.
+    // A nested Zellij server can inherit the marker from a restored command that starts it.
     pane_env.insert(
         PANE_RESURRECTED_ENV_VAR.to_owned(),
-        resurrected.then(|| "1".to_owned()),
+        spawn_restored_command.then(|| "1".to_owned()),
     );
     pane_env
 }
@@ -230,9 +234,7 @@ impl From<&PtyInstruction> for PtyContext {
             PtyInstruction::NewTab(..) => PtyContext::NewTab,
             PtyInstruction::OverrideLayout(..) => PtyContext::OverrideLayout,
             PtyInstruction::ReRunCommandInPane(..) => PtyContext::ReRunCommandInPane,
-            PtyInstruction::RunCommandInShellInPane { .. } => {
-                PtyContext::RunCommandInShellInPane
-            },
+            PtyInstruction::RunCommandInShellInPane { .. } => PtyContext::RunCommandInShellInPane,
             PtyInstruction::PlumbText { .. } => PtyContext::PlumbText,
             PtyInstruction::DropToShellInPane { .. } => PtyContext::DropToShellInPane,
             PtyInstruction::SpawnInPlaceTerminal(..) => PtyContext::SpawnInPlaceTerminal,
@@ -283,6 +285,16 @@ pub(crate) struct Pty {
     pending_restored_panes: HashSet<u32>,
     saved_terminal_ids: HashSet<u32>,
     session_id: Option<String>,
+}
+
+/// How to start a process in a held pane, including who runs the saved command.
+enum PaneRestart {
+    DirectCommand,
+    DropToShell,
+    CommandInShell {
+        command: RunCommand,
+        completion_tx: Option<NotificationEnd>,
+    },
 }
 
 pub(crate) fn pty_thread_main(mut pty: Pty, layout: Box<Layout>, session_id: String) -> Result<()> {
@@ -698,41 +710,7 @@ pub(crate) fn pty_thread_main(mut pty: Pty, layout: Box<Layout>, session_id: Str
                     .context("failed to close tabs")?;
             },
             PtyInstruction::ReRunCommandInPane(pane_id, run_command, _completion_tx) => {
-                let err_context = || format!("failed to rerun command in pane {:?}", pane_id);
-
-                match pty
-                    .rerun_command_in_pane(pane_id, run_command.clone(), None)
-                    .with_context(err_context)
-                {
-                    Ok(..) => {},
-                    Err(err) => match err.downcast_ref::<ZellijError>() {
-                        Some(ZellijError::CommandNotFound { terminal_id, .. }) => {
-                            if run_command.hold_on_close {
-                                pty.bus
-                                    .senders
-                                    .send_to_screen(ScreenInstruction::PtyBytes(
-                                        *terminal_id,
-                                        format!(
-                                            "Command not found: {}",
-                                            run_command.command.display()
-                                        )
-                                        .as_bytes()
-                                        .to_vec(),
-                                    ))
-                                    .with_context(err_context)?;
-                                pty.bus
-                                    .senders
-                                    .send_to_screen(ScreenInstruction::HoldPane(
-                                        PaneId::Terminal(*terminal_id),
-                                        Some(2), // exit status
-                                        run_command,
-                                    ))
-                                    .with_context(err_context)?;
-                            }
-                        },
-                        _ => Err::<(), _>(err).non_fatal(),
-                    },
-                }
+                pty.rerun_held_command_in_pane(pane_id, run_command)?;
             },
             PtyInstruction::RunCommandInShellInPane {
                 pane_id,
@@ -740,16 +718,26 @@ pub(crate) fn pty_thread_main(mut pty: Pty, layout: Box<Layout>, session_id: Str
                 command,
                 completion_tx,
             } => {
-                let err_context = || format!("failed to run command in shell for pane {:?}", pane_id);
+                // Match --force-run-commands on non-Unix, where the configured shell may not
+                // support the Unix command-scoped environment.
+                if !cfg!(unix)
+                    && matches!(pane_id, PaneId::Terminal(id) if pty.pending_restored_panes.contains(&id))
+                {
+                    pty.rerun_held_command_in_pane(pane_id, command)?;
+                    continue;
+                }
+                let err_context =
+                    || format!("failed to run command in shell for pane {:?}", pane_id);
                 let shell_command =
                     shell_for_run_command(shell.unwrap_or_else(get_default_shell), &command);
-                let command_input = shell_input_for_run_command(&command);
-
                 match pty
                     .rerun_command_in_pane(
                         pane_id,
                         shell_command.clone(),
-                        Some((command_input, completion_tx)),
+                        PaneRestart::CommandInShell {
+                            command,
+                            completion_tx,
+                        },
                     )
                     .with_context(err_context)
                 {
@@ -788,7 +776,7 @@ pub(crate) fn pty_thread_main(mut pty: Pty, layout: Box<Layout>, session_id: Str
                     ..Default::default()
                 };
                 match pty
-                    .rerun_command_in_pane(pane_id, run_command.clone(), None)
+                    .rerun_command_in_pane(pane_id, run_command.clone(), PaneRestart::DropToShell)
                     .with_context(err_context)
                 {
                     Ok(..) => {},
@@ -1658,9 +1646,13 @@ impl Pty {
                     let startup_input = run_command
                         .as_ref()
                         .filter(|command| auto_restore_in_shell(restored, command))
-                        .map(|command| PtyWriteInstruction::Write(
-                            shell_input_for_run_command(command), terminal_id, None,
-                        ));
+                        .map(|command| {
+                            PtyWriteInstruction::Write(
+                                shell_input_for_run_command(command, restored),
+                                terminal_id,
+                                None,
+                            )
+                        });
                     let activity_flag =
                         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let terminal_bytes = async_runtime().spawn({
@@ -2030,7 +2022,7 @@ impl Pty {
                             cmd,
                             quit_cb,
                             self.default_editor.clone(),
-                            &pane_spawn_env(&self.pane_env, None, restored),
+                            &pane_spawn_env(&self.pane_env, None, restored && !in_shell),
                             restored_terminal_id,
                         )
                         .with_context(err_context)
@@ -2244,13 +2236,46 @@ impl Pty {
             ));
     }
 
-    /// Re-run a terminal command and optionally queue input for the new process startup.
-    /// Starts a process in an existing terminal, consuming its restore marker on a successful spawn.
-    pub fn rerun_command_in_pane(
+    /// Runs a held command directly, keeping the pane held on lookup failure when requested.
+    fn rerun_held_command_in_pane(&mut self, pane_id: PaneId, command: RunCommand) -> Result<()> {
+        let err_context = || format!("failed to rerun command in pane {:?}", pane_id);
+        if let Err(err) =
+            self.rerun_command_in_pane(pane_id, command.clone(), PaneRestart::DirectCommand)
+        {
+            match err.downcast_ref::<ZellijError>() {
+                Some(ZellijError::CommandNotFound { terminal_id, .. }) => {
+                    if command.hold_on_close {
+                        let text = format!("Command not found: {}", command.command.display());
+                        self.bus
+                            .senders
+                            .send_to_screen(ScreenInstruction::PtyBytes(
+                                *terminal_id,
+                                text.into_bytes(),
+                            ))
+                            .with_context(err_context)?;
+                        self.bus
+                            .senders
+                            .send_to_screen(ScreenInstruction::HoldPane(
+                                PaneId::Terminal(*terminal_id),
+                                Some(2),
+                                command,
+                            ))
+                            .with_context(err_context)?;
+                    }
+                },
+                _ => Err::<(), _>(err).with_context(err_context).non_fatal(),
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts a process in an existing terminal, consuming its pending restore on a successful spawn.
+    /// Only the saved command gets the marker, even when an interactive shell launches it.
+    fn rerun_command_in_pane(
         &mut self,
         pane_id: PaneId,
         mut run_command: RunCommand,
-        write_after_initial_output_settles: Option<(Vec<u8>, Option<NotificationEnd>)>,
+        restart: PaneRestart,
     ) -> Result<()> {
         let err_context = || format!("failed to rerun command in pane {:?}", pane_id);
 
@@ -2298,10 +2323,11 @@ impl Pty {
                         }
                     }
                 });
+                let restored = self.pending_restored_panes.contains(&id);
                 let pane_env = pane_spawn_env(
                     &self.pane_env,
                     self.origin_pane_ids.get(&id).copied(),
-                    self.pending_restored_panes.contains(&id),
+                    restored && matches!(&restart, PaneRestart::DirectCommand),
                 );
                 let (reader, child_pid): (Box<dyn AsyncReader>, Option<u32>) = self
                     .bus
@@ -2314,9 +2340,17 @@ impl Pty {
                     .with_context(err_context)?;
                 self.pending_restored_panes.remove(&id);
                 let activity_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let write_after_initial_output_settles = write_after_initial_output_settles.map(
-                    |(bytes, completion_tx)| PtyWriteInstruction::Write(bytes, id, completion_tx),
-                );
+                let startup_input = match restart {
+                    PaneRestart::CommandInShell {
+                        command,
+                        completion_tx,
+                    } => Some(PtyWriteInstruction::Write(
+                        shell_input_for_run_command(&command, restored),
+                        id,
+                        completion_tx,
+                    )),
+                    _ => None,
+                };
                 let terminal_bytes = async_runtime().spawn({
                     let err_context =
                         |pane_id| format!("failed to run async task for pane {pane_id:?}");
@@ -2330,7 +2364,7 @@ impl Pty {
                             senders,
                             debug_to_file,
                             activity_flag,
-                            write_after_initial_output_settles,
+                            startup_input,
                         )
                         .listen()
                         .await
@@ -2983,11 +3017,15 @@ fn shell_for_run_command(shell: PathBuf, command: &RunCommand) -> RunCommand {
     }
 }
 
-/// Build the input line used to run a serialized command inside an interactive shell.
-fn shell_input_for_run_command(run_command: &RunCommand) -> Vec<u8> {
-    let mut command_line = shell_command_line(run_command);
-    command_line.push('\n');
-    command_line.into_bytes()
+/// Build a foreground command line without exporting the restore marker in the shell.
+fn shell_input_for_run_command(run_command: &RunCommand, restored: bool) -> Vec<u8> {
+    let command_line = shell_command_line(run_command);
+    if cfg!(unix) && restored {
+        // env replaces itself with the command, so the interactive shell still owns job control.
+        format!("env {PANE_RESURRECTED_ENV_VAR}=1 {command_line}\n").into_bytes()
+    } else {
+        format!("{command_line}\n").into_bytes()
+    }
 }
 
 /// Reconstruct a shell command line from the saved command path and argv.
@@ -3003,12 +3041,10 @@ fn shell_command_line(run_command: &RunCommand) -> String {
 #[cfg(not(windows))]
 fn shell_escape_arg(arg: &str) -> String {
     if !arg.is_empty()
-        && arg
-            .chars()
-            .all(|c| {
-                c.is_ascii_alphanumeric()
-                    || matches!(c, '_' | '-' | '.' | '/' | ':' | '=' | '@' | '%' | '+')
-            })
+        && arg.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '-' | '.' | '/' | ':' | '=' | '@' | '%' | '+')
+        })
     {
         arg.to_owned()
     } else {
@@ -3020,12 +3056,10 @@ fn shell_escape_arg(arg: &str) -> String {
 #[cfg(windows)]
 fn shell_escape_arg(arg: &str) -> String {
     if !arg.is_empty()
-        && arg
-            .chars()
-            .all(|c| {
-                !c.is_ascii_whitespace()
-                    && !matches!(c, '"' | '^' | '&' | '|' | '<' | '>' | '(' | ')' | '%' | '!')
-            })
+        && arg.chars().all(|c| {
+            !c.is_ascii_whitespace()
+                && !matches!(c, '"' | '^' | '&' | '|' | '<' | '>' | '(' | ')' | '%' | '!')
+        })
     {
         arg.to_owned()
     } else {

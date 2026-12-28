@@ -91,9 +91,11 @@ fn quitting_session_saves_final_resurrection_state_without_waiting_for_interval(
 }
 
 #[test]
-fn running_a_saved_command_starts_clean_and_marks_the_shell_spawn() {
+fn running_a_saved_command_starts_clean_and_marks_only_the_command() {
     let mut zellij = TestRunner::new(TERMINAL_SIZE)
-        .with_config("session_serialization true\nserialize_pane_viewport true\ndisable_session_metadata false")
+        .with_config(
+            "session_serialization true\nserialize_pane_viewport true\ndisable_session_metadata false\nenv {\n    ZELLIJ_PANE_RESURRECTED \"stale\"\n}",
+        )
         .with_layout(LayoutInfo::Stringified(
             r#"layout { pane command="restored-command"; }"#.to_owned(),
         ))
@@ -119,14 +121,12 @@ fn running_a_saved_command_starts_clean_and_marks_the_shell_spawn() {
     zellij.wait_until("the restored shell started", |grid| {
         restored.terminal_action().is_some() && !grid.contains("Waiting to run:")
     });
-    assert_eq!(
-        restored.env_var("ZELLIJ_PANE_RESURRECTED").as_deref(),
-        Some("1")
-    );
+    assert_eq!(restored.env_var("ZELLIJ_PANE_RESURRECTED"), None);
     restored.output(PROMPT);
-    restored.wait_for_stdin("the saved command was sent to the shell", |stdin| {
-        stdin.ends_with(b"restored-command\n")
-    });
+    restored.wait_for_stdin(
+        "the saved command was sent to the shell with the marker",
+        |stdin| stdin.ends_with(b"env ZELLIJ_PANE_RESURRECTED=1 restored-command\n"),
+    );
     restored.output(b"FRESH_COMMAND_OUTPUT\r\n");
     zellij.wait_until("fresh output after running the command", |grid| {
         grid.contains("FRESH_COMMAND_OUTPUT")
@@ -174,23 +174,27 @@ fn force_run_starts_commands_in_a_shell_without_replaying_their_history() {
     let panes = [zellij.expect_pty_spawn(), zellij.expect_pty_spawn()];
     let command = panes
         .iter()
-        .find(|pane| pane.env_var("ZELLIJ_PANE_RESURRECTED").as_deref() == Some("1"))
-        .expect("the saved command should be started without waiting for Enter");
+        .find(|pane| {
+            matches!(
+                pane.terminal_action(),
+                Some(TerminalAction::RunCommand(shell))
+                    if shell.cwd.as_deref() == Some(Path::new("/restore-workspace"))
+            )
+        })
+        .expect("the saved command should get a shell without waiting for Enter");
     for pane in &panes {
-        let expected = (pane.terminal_id() == command.terminal_id()).then_some("1");
-        assert_eq!(pane.env_var("ZELLIJ_PANE_RESURRECTED").as_deref(), expected);
+        assert_eq!(pane.env_var("ZELLIJ_PANE_RESURRECTED"), None);
     }
     assert!(matches!(
         command.terminal_action(),
         Some(TerminalAction::RunCommand(shell))
-            if shell.command == Path::new("/configured-shell")
-                && shell.cwd.as_deref() == Some(Path::new("/restore-workspace"))
-                && !shell.hold_on_close
+            if shell.command == Path::new("/configured-shell") && !shell.hold_on_close
     ));
     command.output(PROMPT);
-    command.wait_for_stdin("the shell starts the saved command without Enter", |stdin| {
-        stdin.ends_with(b"restored-command 'two words'\n")
-    });
+    command.wait_for_stdin(
+        "the shell starts the saved command without Enter",
+        |stdin| stdin.ends_with(b"env ZELLIJ_PANE_RESURRECTED=1 restored-command 'two words'\n"),
+    );
     command.output(b"FRESH_APP_OUTPUT\r\n");
     zellij.wait_until("only the shell replays saved output", |grid| {
         grid.contains("FRESH_APP_OUTPUT")
@@ -290,12 +294,10 @@ fn terminal_ids_survive_resurrection_without_reusing_closed_ids() {
                     .iter()
                     .find(|pane| pane.terminal_id() == *id)
                     .unwrap();
-                assert_eq!(
-                    pane.env_var("ZELLIJ_PANE_RESURRECTED").as_deref(),
-                    Some("1")
-                );
+                assert_eq!(pane.env_var("ZELLIJ_PANE_RESURRECTED"), None);
                 pane.output(PROMPT);
-                let expected_input = format!("{}\n", command.display());
+                let expected_input =
+                    format!("env ZELLIJ_PANE_RESURRECTED=1 {}\n", command.display());
                 pane.wait_for_stdin("the command reached its original pane", |stdin| {
                     stdin.ends_with(expected_input.as_bytes())
                 });
@@ -316,7 +318,7 @@ fn terminal_ids_survive_resurrection_without_reusing_closed_ids() {
             foreground.output(PROMPT);
             foreground.wait_for_stdin(
                 "the saved command ran in the original terminal ID",
-                |stdin| stdin.ends_with(b"restored-command\n"),
+                |stdin| stdin.ends_with(b"env ZELLIJ_PANE_RESURRECTED=1 restored-command\n"),
             );
         }
 
@@ -400,10 +402,7 @@ fn dropping_to_shell_restores_floating_titles_with_or_without_saved_output() {
                 && !grid.contains("Waiting to run:")
                 && grid.contains("PRIVATE FLOATING OUTPUT") == serialize_viewport
         });
-        assert_eq!(
-            floating.env_var("ZELLIJ_PANE_RESURRECTED").as_deref(),
-            Some("1")
-        );
+        assert_eq!(floating.env_var("ZELLIJ_PANE_RESURRECTED"), None);
         floating.output(b"\x1b]2;new floating title\x07");
         zellij.wait_until("live title replaced saved floating title", |grid| {
             grid.contains("new floating title") && !grid.contains("floating project")

@@ -218,9 +218,30 @@ fn shell_input_for_run_command_quotes_shell_arguments() {
     run_command.args = vec!["two words".into(), "quote's".into(), "".into()];
 
     assert_eq!(
-        shell_input_for_run_command(&run_command),
+        shell_input_for_run_command(&run_command, false),
         b"suspended-command 'two words' 'quote'\\''s' ''\n"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_marker_is_visible_to_the_command_but_not_the_next_job() {
+    let mut run_command = RunCommand::new(PathBuf::from("/bin/sh"));
+    run_command.args = vec![
+        "-c".into(),
+        r#"printf 'restored=%s\n' "$ZELLIJ_PANE_RESURRECTED""#.into(),
+    ];
+    let mut script = String::from_utf8(shell_input_for_run_command(&run_command, true)).unwrap();
+    script.push_str(r#"/bin/sh -c 'printf "next=%s\n" "${ZELLIJ_PANE_RESURRECTED-unset}"'"#);
+
+    let output = Command::new("/bin/sh")
+        .args(["-c", &script])
+        .env_remove(PANE_RESURRECTED_ENV_VAR)
+        .output()
+        .unwrap();
+
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"restored=1\nnext=unset\n");
 }
 
 #[test]
