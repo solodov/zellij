@@ -1629,13 +1629,22 @@ fn acme_find_searches_the_menu_source_and_navigates_while_editing() {
 
     tab.update_search_term(b" new".to_vec(), client_id).unwrap();
     assert!(render(&mut tab).contains("find: needle new▏"));
+    tab.handle_pty_bytes(1, b"output resumed\r\n".to_vec())
+        .unwrap();
+    assert!(!tab
+        .get_pane_with_id(source)
+        .unwrap()
+        .dump_screen(false, None)
+        .contains("output resumed"));
     tab.handle_mouse_event(&MouseEvent::new_middle_press_event(click), client_id)
         .unwrap();
     assert!(!matches!(
         tab.get_client_input_mode(client_id),
         Some(InputMode::EnterSearch | InputMode::Search)
     ));
-    assert!(!render(&mut tab).contains("find:"));
+    let screen = render(&mut tab);
+    assert!(!screen.contains("find:"));
+    assert!(screen.contains("output resumed"));
 }
 
 #[test]

@@ -1,12 +1,24 @@
 use super::Selection;
+use crate::output::OutputBuffer;
 use crate::panes::grapheme_join;
 use crate::panes::terminal_character::TerminalCharacter;
 use crate::panes::{Grid, Row};
+use regex::{Regex, RegexBuilder};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt::Debug;
 use zellij_utils::input::actions::SearchDirection;
 use zellij_utils::position::Position;
+
+/// A regex match can extend above or below the viewport when its line soft-wraps.
+fn repaint_search_match(output: &mut OutputBuffer, selection: &Selection, height: usize) {
+    let start = selection.start.line().max(0) as usize;
+    let end = selection.end.line().saturating_add(1).max(0) as usize;
+    let end = end.min(height);
+    if start < end {
+        output.update_lines(start, end - 1);
+    }
+}
 
 fn is_word_boundary(x: &Option<char>) -> bool {
     x.map_or(true, |c| !c.is_alphanumeric() && c != '_')
@@ -29,7 +41,7 @@ fn search_selection_matches_anchor(selection: &Selection, anchor: &Selection) ->
 
 struct HaystackCell {
     byte_start: usize,
-    row: usize,
+    row: isize,
     column: usize,
     width: usize,
 }
@@ -40,15 +52,15 @@ struct Haystack {
 }
 
 impl Haystack {
-    fn new(ridx: usize, row: &Row, tail: &[&Row]) -> Self {
+    fn from_rows<'a>(rows: impl Iterator<Item = (isize, &'a Row)>) -> Self {
         let mut text = String::new();
         let mut cells = Vec::new();
-        for (offset, current) in std::iter::once(row).chain(tail.iter().copied()).enumerate() {
+        for (row, current) in rows {
             let mut column = 0;
             for cell in &current.columns {
                 cells.push(HaystackCell {
                     byte_start: text.len(),
-                    row: ridx + offset,
+                    row,
                     column,
                     width: cell.width(),
                 });
@@ -65,6 +77,18 @@ impl Haystack {
             .partition_point(|cell| cell.byte_start <= byte_offset)
             .checked_sub(1)?;
         self.cells.get(index)
+    }
+
+    fn selection(&self, start: usize, end: usize) -> Option<Selection> {
+        let first = self.cell_containing(start)?;
+        let last = self.cell_containing(end.checked_sub(1)?)?;
+        let mut selection = Selection::default();
+        selection.start(Position::new(first.row as i32, first.column as u16));
+        selection.end(Position::new(
+            last.row as i32,
+            (last.column + last.width) as u16,
+        ));
+        Some(selection)
     }
 }
 
@@ -114,9 +138,26 @@ pub struct SearchResult {
     pub whole_word_only: bool, // TODO
     // Jump from the bottom to the top (or vice versa), if we run out of lines to search
     pub wrap_search: bool,
+    // A Find session keeps its original viewport even when its query is empty or invalid.
+    find_origin: Option<u64>,
+    regex: Option<Regex>,
 }
 
 impl SearchResult {
+    pub(super) fn is_find(&self) -> bool {
+        self.find_origin.is_some()
+    }
+
+    fn compile_find(&mut self) {
+        self.regex = (!self.needle.is_empty())
+            .then(|| {
+                RegexBuilder::new(&self.needle)
+                    .case_insensitive(self.case_insensitive)
+                    .build()
+                    .ok()
+            })
+            .flatten();
+    }
     /// This is only used for Debug formatting Grid, which itself is only used
     /// for tests.
     #[allow(clippy::ptr_arg)]
@@ -241,25 +282,17 @@ impl SearchResult {
         if self.needle.is_empty() || row.columns.is_empty() {
             return res;
         }
-        let haystack = Haystack::new(ridx, row, tail);
-        for (start, end) in self.find_matches_in(&haystack) {
-            let (Some(first), Some(last)) = (
-                haystack.cell_containing(start),
-                haystack.cell_containing(end - 1),
-            ) else {
-                continue;
-            };
-            if first.row != ridx {
-                continue;
-            }
-            let mut selection = Selection::default();
-            selection.start(Position::new(first.row as i32, first.column as u16));
-            selection.end(Position::new(
-                last.row as i32,
-                (last.column + last.width) as u16,
-            ));
-            res.push(selection);
-        }
+        let rows = std::iter::once(row)
+            .chain(tail.iter().copied())
+            .enumerate()
+            .map(|(offset, row)| ((ridx + offset) as isize, row));
+        let haystack = Haystack::from_rows(rows);
+        res.extend(
+            self.find_matches_in(&haystack)
+                .into_iter()
+                .filter_map(|(start, end)| haystack.selection(start, end))
+                .filter(|selection| selection.start.line() == ridx as isize),
+        );
         res
     }
 
@@ -388,10 +421,67 @@ impl Grid {
     pub fn clear_search(&mut self) {
         // Clearing all previous highlights
         for res in &self.search_results.selections {
-            self.output_buffer
-                .update_lines(res.start.line() as usize, res.end.line() as usize);
+            repaint_search_match(&mut self.output_buffer, res, self.height);
         }
         self.search_results = Default::default();
+    }
+
+    /// Remember the bottom of the current viewport, even if it is above the live end.
+    pub(super) fn start_find(&mut self) {
+        self.clear_search();
+        self.search_results.find_origin = Some(self.find_viewport_end());
+        self.search_results.wrap_search = true;
+    }
+
+    /// Rebuild the regex and reset navigation to the original viewport. Returns false for Look.
+    pub(super) fn update_find(&mut self, needle: &str) -> bool {
+        let Some(origin) = self.search_results.find_origin else {
+            return false;
+        };
+        if self.search_results.needle == needle {
+            return true;
+        }
+        let wrap_search = self.search_results.wrap_search;
+        let whole_word_only = self.search_results.whole_word_only;
+        let case_insensitive = self.search_results.case_insensitive;
+        // Drop the previous results before moving back, so scrolling does not search stale text.
+        self.clear_search();
+        self.restore_find_viewport(origin);
+        self.search_results = SearchResult {
+            needle: needle.to_owned(),
+            find_origin: Some(origin),
+            wrap_search,
+            whole_word_only,
+            case_insensitive,
+            ..Default::default()
+        };
+        self.search_results.compile_find();
+        self.search_viewport();
+        self.is_scrolled |= self.search_results.regex.is_some();
+        true
+    }
+
+    fn restore_find_viewport(&mut self, origin: u64) {
+        let mut current = self.find_viewport_end();
+        if current > origin {
+            while current > origin && !self.lines_above.is_empty() {
+                self.scroll_up_one_line();
+                let next = self.find_viewport_end();
+                if next >= current {
+                    break;
+                }
+                current = next;
+            }
+        } else {
+            while current < origin && !self.lines_below.is_empty() {
+                self.scroll_down_one_line();
+                let next = self.find_viewport_end();
+                if next <= current {
+                    break;
+                }
+                current = next;
+            }
+        }
     }
 
     pub fn set_search_string(&mut self, needle: &str) {
@@ -436,19 +526,26 @@ impl Grid {
         };
 
         if let Some(previous_active) = self.search_results.active {
-            self.output_buffer.update_lines(
-                previous_active.start.line() as usize,
-                previous_active.end.line() as usize,
-            );
+            repaint_search_match(&mut self.output_buffer, &previous_active, self.height);
         }
         self.search_results.active = Some(active_result);
-        self.output_buffer.update_lines(
-            active_result.start.line() as usize,
-            active_result.end.line() as usize,
-        );
+        repaint_search_match(&mut self.output_buffer, &active_result, self.height);
     }
 
     pub fn search_viewport(&mut self) {
+        if self.search_results.is_find() {
+            if self.search_results.regex.is_some() {
+                for ridx in 0..self.viewport.len() {
+                    if ridx == 0 || self.viewport[ridx].is_canonical {
+                        for selection in self.find_line_matches(ridx) {
+                            repaint_search_match(&mut self.output_buffer, &selection, self.height);
+                            self.search_results.selections.push(selection);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         for ridx in 0..self.viewport.len() {
             let row = &self.viewport[ridx];
             let mut tail = Vec::new();
@@ -462,9 +559,7 @@ impl Grid {
             }
             let selections = self.search_results.search_row(ridx, row, &tail);
             for sel in &selections {
-                // Cast works because we can' be negative here
-                self.output_buffer
-                    .update_lines(sel.start.line() as usize, sel.end.line() as usize);
+                repaint_search_match(&mut self.output_buffer, sel, self.height);
             }
 
             for selection in selections {
@@ -473,11 +568,106 @@ impl Grid {
         }
     }
 
+    /// Search the entire logical output line containing `ridx`, even if a soft wrap puts part
+    /// of it outside the viewport. Anchors such as `^` and `$` only see real line boundaries.
+    fn find_line_matches(&self, ridx: usize) -> Vec<Selection> {
+        let Some(regex) = &self.search_results.regex else {
+            return vec![];
+        };
+        let first = (0..=ridx)
+            .rev()
+            .find(|&i| self.viewport[i].is_canonical)
+            .unwrap_or(0);
+        let end = (ridx + 1..self.viewport.len())
+            .find(|&i| self.viewport[i].is_canonical)
+            .unwrap_or(self.viewport.len());
+        let above_start = if first == 0 && !self.viewport[0].is_canonical {
+            self.lines_above
+                .iter()
+                .rposition(|row| row.is_canonical)
+                .unwrap_or(0)
+        } else {
+            self.lines_above.len()
+        };
+        let above = self
+            .lines_above
+            .range(above_start..)
+            .enumerate()
+            .map(|(i, row)| {
+                (
+                    i as isize - (self.lines_above.len() - above_start) as isize,
+                    row,
+                )
+            });
+        let visible = self
+            .viewport
+            .range(first..end)
+            .enumerate()
+            .map(|(i, row)| ((first + i) as isize, row));
+        let below = self
+            .lines_below
+            .iter()
+            .take_while(|row| end == self.viewport.len() && !row.is_canonical)
+            .enumerate()
+            .map(|(i, row)| ((end + i) as isize, row));
+        let haystack = Haystack::from_rows(above.chain(visible).chain(below));
+        regex
+            .find_iter(&haystack.text)
+            .filter(|m| {
+                self.search_results
+                    .accepts_match(&haystack.text, m.start(), m.end())
+            })
+            .filter_map(|m| haystack.selection(m.start(), m.end()))
+            .filter(|sel| sel.end.line() >= 0 && sel.start.line() < self.viewport.len() as isize)
+            .collect()
+    }
+
+    /// Update visible Find highlights after a one-row scroll without rescanning every line.
+    pub(super) fn find_after_scroll(&mut self, direction: SearchDirection) -> bool {
+        let toward_older = matches!(direction, SearchDirection::Up);
+        let Some(last) = self.viewport.len().checked_sub(1) else {
+            return false;
+        };
+        for selection in self
+            .search_results
+            .selections
+            .iter_mut()
+            .chain(self.search_results.active.iter_mut())
+        {
+            if toward_older {
+                selection.move_down(1);
+            } else {
+                selection.move_up(1);
+            }
+        }
+        let visible = |selection: &Selection| {
+            selection.end.line() >= 0 && selection.start.line() <= last as isize
+        };
+        self.search_results.selections.retain(visible);
+        self.search_results.unset_active_selection_if_nonexistent();
+        let incoming = self.find_line_matches(if toward_older { 0 } else { last });
+        let mut found = false;
+        for selection in incoming {
+            if !self.search_results.selections.contains(&selection) {
+                self.search_results.selections.push(selection);
+                found = true;
+            }
+        }
+        if found {
+            self.search_results
+                .selections
+                .sort_by_key(|sel| (sel.start.line(), sel.start.column()));
+        }
+        found
+    }
+
     pub fn toggle_search_case_sensitivity(&mut self) {
         self.search_results.case_insensitive = !self.search_results.case_insensitive;
+        if self.search_results.is_find() {
+            self.search_results.compile_find();
+        }
         for line in self.search_results.selections.drain(..) {
-            self.output_buffer
-                .update_lines(line.start.line() as usize, line.end.line() as usize);
+            repaint_search_match(&mut self.output_buffer, &line, self.height);
         }
         self.search_viewport();
         // Maybe the selection we had is now gone
@@ -491,8 +681,7 @@ impl Grid {
     pub fn toggle_search_whole_words(&mut self) {
         self.search_results.whole_word_only = !self.search_results.whole_word_only;
         for line in self.search_results.selections.drain(..) {
-            self.output_buffer
-                .update_lines(line.start.line() as usize, line.end.line() as usize);
+            repaint_search_match(&mut self.output_buffer, &line, self.height);
         }
         self.search_results.active = None;
         self.search_viewport();
@@ -501,6 +690,9 @@ impl Grid {
     }
 
     fn search_scrollbuffer(&mut self, dir: SearchDirection) {
+        if self.search_results.is_find() && self.search_results.regex.is_none() {
+            return;
+        }
         let first_sel = self.search_results.selections.first();
         let last_sel = self.search_results.selections.last();
 
@@ -540,20 +732,14 @@ impl Grid {
         };
         // We can stay in the viewport and just move the active selection
         let active_idx = self.search_results.active.get_or_insert(new_active);
-        self.output_buffer.update_lines(
-            active_idx.start.line() as usize,
-            active_idx.end.line() as usize,
-        );
+        repaint_search_match(&mut self.output_buffer, active_idx, self.height);
         if !search_viewport_for_the_first_time {
             match dir {
                 SearchDirection::Up => self.search_results.move_active_selection_to_prev(),
                 SearchDirection::Down => self.search_results.move_active_selection_to_next(),
             };
             if let Some(new_active) = self.search_results.active {
-                self.output_buffer.update_lines(
-                    new_active.start.line() as usize,
-                    new_active.end.line() as usize,
-                );
+                repaint_search_match(&mut self.output_buffer, &new_active, self.height);
             }
         }
     }

@@ -3234,8 +3234,8 @@ Config {
                 bare_key: Enter,
                 key_modifiers: {},
             }: [
-                SwitchToMode {
-                    input_mode: Search,
+                Search {
+                    direction: Up,
                 },
             ],
         },

@@ -32,6 +32,7 @@ use std::{
 use zellij_utils::{
     consts::{DEFAULT_SCROLL_BUFFER_SIZE, SCROLL_BUFFER_SIZE},
     data::{Palette, PaletteColor, Styling},
+    input::actions::SearchDirection,
     input::mouse::{MouseEvent, MouseEventType},
     input::options::DEFAULT_WORD_SEPARATORS,
     nested_session::{self, NestedSessionMessage},
@@ -1670,6 +1671,12 @@ impl Grid {
     fn invalidate_scroll_offset(&mut self) {
         self.scrollback_epoch = self.scrollback_epoch.wrapping_add(1);
     }
+    /// Position just after the visible rows, in retained scrollback plus evicted rows. Unlike
+    /// the distance from the live end, this does not move when output is appended at the bottom.
+    pub(super) fn find_viewport_end(&self) -> u64 {
+        self.lines_discarded
+            .saturating_add((self.scrollback_display_rows + self.viewport.len()) as u64)
+    }
     pub fn scrollback_position_and_length(&self) -> (usize, usize) {
         if self.uses_unwrapped_display() {
             return self.display_wrap_projection().scrollback_position_and_length();
@@ -1907,10 +1914,13 @@ impl Grid {
             if let Some(command_output_flash) = self.command_output_flash.as_mut() {
                 command_output_flash.move_down(1);
             }
-            // Move all search-selections down one line as well
-            found_something = self
-                .search_results
-                .move_down(1, &self.viewport, self.height);
+            // Translate existing highlights and search the incoming row.
+            found_something = if self.search_results.is_find() {
+                self.find_after_scroll(SearchDirection::Up)
+            } else {
+                self.search_results
+                    .move_down(1, &self.viewport, self.height)
+            };
         }
         self.output_buffer.update_all_lines();
         found_something
@@ -1957,10 +1967,13 @@ impl Grid {
             if let Some(command_output_flash) = self.command_output_flash.as_mut() {
                 command_output_flash.move_up(1);
             }
-            // Move all search-selections up one line as well
-            found_something =
+            // Translate existing highlights and search the incoming row.
+            found_something = if self.search_results.is_find() {
+                self.find_after_scroll(SearchDirection::Down)
+            } else {
                 self.search_results
-                    .move_up(1, &self.viewport, &self.lines_below, self.height);
+                    .move_up(1, &self.viewport, &self.lines_below, self.height)
+            };
             self.output_buffer.update_all_lines();
         }
         if self.lines_below.is_empty() {

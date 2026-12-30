@@ -1057,6 +1057,8 @@ pub trait Pane {
     fn get_line_number(&self) -> Option<usize> {
         None
     }
+    /// Start an editable regex search from the current viewport.
+    fn start_find(&mut self) {}
     fn update_search_term(&mut self, _needle: &str) {
         // No-op by default (only terminal-panes currently have search capability)
     }
@@ -9150,6 +9152,16 @@ impl Tab {
         self.tiled_panes.panes_to_hide_count()
     }
 
+    /// Capture the active pane's search origin before switching the client to query entry.
+    pub fn start_find(&mut self, client_id: ClientId) {
+        // If the mouse opened Find, the tab has already started it before the mode round trip.
+        if self.get_client_input_mode(client_id) != Some(InputMode::EnterSearch) {
+            if let Some(pane) = self.get_active_pane_or_floating_pane_mut(client_id) {
+                pane.start_find();
+            }
+        }
+    }
+
     pub fn update_search_term(&mut self, buf: Vec<u8>, client_id: ClientId) -> Result<()> {
         if let Some(active_pane) = self.get_active_pane_or_floating_pane_mut(client_id) {
             if let Ok(s) = str::from_utf8(&buf) {
@@ -9193,9 +9205,19 @@ impl Tab {
         }
     }
 
+    /// Clear the search without moving the viewport. At the live end, resume buffered output.
     pub fn clear_search(&mut self, client_id: ClientId) {
-        if let Some(active_pane) = self.get_active_pane_or_floating_pane_mut(client_id) {
-            active_pane.clear_search();
+        let Some(pane) = self.get_active_pane_or_floating_pane_mut(client_id) else {
+            return;
+        };
+        pane.clear_search();
+        if let PaneId::Terminal(id) = pane.pid() {
+            if pane.viewport_is_at_bottom() {
+                if pane.is_scrolled() {
+                    pane.clear_scroll();
+                }
+                self.process_pending_vte_events(id).non_fatal();
+            }
         }
     }
 

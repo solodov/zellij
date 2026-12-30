@@ -1253,6 +1253,12 @@ impl Pane for TerminalPane {
         Some(self.grid.absolute_position_in_scrollback() + 1)
     }
 
+    fn start_find(&mut self) {
+        self.search_term.clear();
+        self.grid.start_find();
+        self.set_should_render(true);
+    }
+
     fn update_search_term(&mut self, needle: &str) {
         match needle {
             TERMINATING_STRING => {
@@ -1265,9 +1271,11 @@ impl Pane for TerminalPane {
                 self.search_term.push_str(c);
             },
         }
-        self.grid.clear_search();
-        if !self.search_term.is_empty() {
-            self.grid.set_search_string(&self.search_term);
+        if !self.grid.update_find(&self.search_term) {
+            self.grid.clear_search();
+            if !self.search_term.is_empty() {
+                self.grid.set_search_string(&self.search_term);
+            }
         }
         self.set_should_render(true);
     }

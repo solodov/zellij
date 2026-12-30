@@ -9271,6 +9271,9 @@ impl Screen {
         }
         mode_info.remote_client = self.client_location(client_id);
 
+        if mode_info.mode == InputMode::EnterSearch && previous_mode != InputMode::EnterSearch {
+            active_tab!(self, client_id, |tab: &mut Tab| tab.start_find(client_id));
+        }
         // If we leave the Search-related modes, we need to clear all previous searches
         let search_related_modes = [InputMode::EnterSearch, InputMode::Search, InputMode::Scroll];
         if search_related_modes.contains(&previous_mode)

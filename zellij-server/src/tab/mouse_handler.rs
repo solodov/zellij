@@ -1883,7 +1883,7 @@ impl MouseHandler {
                 // The menu can overlap another pane. Find belongs to the pane that opened it.
                 tab.focus_pane_with_id(menu.pane_id, false, false, client_id)?;
                 if tab.get_active_pane_id(client_id) == Some(menu.pane_id) {
-                    tab.clear_search(client_id);
+                    tab.start_find(client_id);
                     Self::switch_client_to_search_mode(tab, client_id, InputMode::EnterSearch)?;
                 }
             },

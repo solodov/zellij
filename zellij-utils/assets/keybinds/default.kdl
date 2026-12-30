@@ -137,7 +137,7 @@ keybinds {
     }
     entersearch {
         bind "Ctrl c" "Esc" { SwitchToMode "Scroll"; }
-        bind "Enter" { SwitchToMode "Search"; }
+        bind "Enter" { Search "up"; }
     }
     renametab {
         bind "Ctrl c" { SwitchToMode "Normal"; }
