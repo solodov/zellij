@@ -11,8 +11,10 @@ use crate::ui::hint_text::{
     exit_code_segments, hover_segments, rerun_segments, resize_segments, HintExitStatus, HintLevel,
     HintSegment, HintTier,
 };
-use crate::ClientId;
-use zellij_utils::data::{client_slot_to_colors, BorderStyle, LineStyle, PaletteColor, Style};
+use crate::{is_acme_command_mode, is_temporary_lock, ClientId};
+use zellij_utils::data::{
+    client_slot_to_colors, BorderStyle, InputMode, LineStyle, PaletteColor, Style,
+};
 use zellij_utils::errors::prelude::*;
 use zellij_utils::pane_size::{Offset, PaneGeom, Viewport};
 use zellij_utils::position::Position;
@@ -102,6 +104,11 @@ pub enum PaneTitleMode {
     Scroll,
     Search,
     Command,
+}
+
+/// Acme keeps the command palette through a deliberate lock, without changing input routing.
+pub(crate) fn acme_uses_command_colors(mode: InputMode, base_mode: InputMode) -> bool {
+    is_acme_command_mode(mode) || is_temporary_lock(mode, base_mode)
 }
 
 impl PaneTitleMode {

@@ -1549,8 +1549,8 @@ fn inactive_acme_tab_rename_input_updates_target_without_switching() {
 
 #[test]
 fn acme_tab_bar_inactive_style_uses_muted_foreground() {
-    let active_style = acme_tab_bar_style(true, Some(InputMode::Normal));
-    let inactive_style = acme_tab_bar_style(false, Some(InputMode::Normal));
+    let active_style = acme_tab_bar_style(true, InputMode::Normal, InputMode::Normal);
+    let inactive_style = acme_tab_bar_style(false, InputMode::Normal, InputMode::Normal);
 
     assert_eq!(
         active_style.foreground,
@@ -1563,7 +1563,7 @@ fn acme_tab_bar_inactive_style_uses_muted_foreground() {
 }
 
 #[test]
-fn acme_tab_bar_uses_steel_blue_in_command_modes() {
+fn acme_tab_bar_uses_steel_blue_for_commands_and_temporary_locks() {
     for mode in [
         InputMode::Tmux,
         InputMode::Pane,
@@ -1571,9 +1571,10 @@ fn acme_tab_bar_uses_steel_blue_in_command_modes() {
         InputMode::Resize,
         InputMode::Move,
         InputMode::Session,
+        InputMode::Locked,
     ] {
-        let active_style = acme_tab_bar_style(true, Some(mode));
-        let inactive_style = acme_tab_bar_style(false, Some(mode));
+        let active_style = acme_tab_bar_style(true, mode, InputMode::Normal);
+        let inactive_style = acme_tab_bar_style(false, mode, InputMode::Normal);
 
         assert_eq!(active_style.background, Some(ACME_COMMAND_BACKGROUND));
         assert_eq!(active_style.foreground, Some(ACME_COMMAND_FOREGROUND));
@@ -1585,8 +1586,8 @@ fn acme_tab_bar_uses_steel_blue_in_command_modes() {
 #[test]
 fn acme_tab_bar_keeps_normal_colors_in_scroll_and_search_modes() {
     for input_mode in [InputMode::Scroll, InputMode::EnterSearch, InputMode::Search] {
-        let active_style = acme_tab_bar_style(true, Some(input_mode));
-        let inactive_style = acme_tab_bar_style(false, Some(input_mode));
+        let active_style = acme_tab_bar_style(true, input_mode, InputMode::Normal);
+        let inactive_style = acme_tab_bar_style(false, input_mode, InputMode::Normal);
 
         assert_eq!(active_style.background, Some(ACME_TAB_BAR_BACKGROUND));
         assert_eq!(
@@ -1610,8 +1611,8 @@ fn acme_tab_bar_uses_normal_colors_for_renames_locked_mode_and_prompts() {
         InputMode::Locked,
         InputMode::Prompt,
     ] {
-        let active_style = acme_tab_bar_style(true, Some(input_mode));
-        let inactive_style = acme_tab_bar_style(false, Some(input_mode));
+        let active_style = acme_tab_bar_style(true, input_mode, InputMode::Locked);
+        let inactive_style = acme_tab_bar_style(false, input_mode, InputMode::Locked);
 
         assert_eq!(active_style.background, Some(ACME_TAB_BAR_BACKGROUND));
         assert_eq!(
@@ -1631,14 +1632,16 @@ fn acme_tab_rename_caret_replaces_padding_without_restyling_tabs() {
     let size = Size { cols: 80, rows: 20 };
     let screen = create_named_acme_tab_bar_screen(size, &["backend 👩‍💻", "", "logs"]);
     let active = Some(0);
-    let normal = screen.acme_tab_bar_chunk(size.cols, active, None, Some(InputMode::Normal));
+    let normal =
+        screen.acme_tab_bar_chunk(size.cols, active, None, InputMode::Normal, InputMode::Normal);
     let segments = screen.acme_tab_bar_segments(size.cols, active);
     for tab_id in [0, 1] {
         let rename = screen.acme_tab_bar_chunk(
             size.cols,
             active,
             Some(tab_id),
-            Some(InputMode::RenameTab),
+            InputMode::RenameTab,
+            InputMode::Normal,
         );
         assert_eq!(
             rename.terminal_characters.len(),
@@ -1663,7 +1666,13 @@ fn acme_tab_rename_caret_replaces_padding_without_restyling_tabs() {
 fn acme_tab_rename_keeps_the_end_of_a_clipped_name_beside_the_caret() {
     let size = Size { cols: 12, rows: 20 };
     let screen = create_named_acme_tab_bar_screen(size, &["deployment-界", "logs"]);
-    let bar = screen.acme_tab_bar_chunk(size.cols, Some(0), None, Some(InputMode::RenameTab));
+    let bar = screen.acme_tab_bar_chunk(
+        size.cols,
+        Some(0),
+        None,
+        InputMode::RenameTab,
+        InputMode::Normal,
+    );
     let mut text = String::new();
     for cell in &bar.terminal_characters {
         cell.push_text_to(&mut text);

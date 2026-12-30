@@ -2362,13 +2362,17 @@ impl Tab {
             .iter()
             .filter_map(|c| self.tiled_panes.get_active_pane_id(*c).map(|p| (*c, p)))
             .collect();
-        let client_modes: Vec<(ClientId, InputMode)> = {
+        let client_modes: Vec<_> = {
             let mode_info = self.mode_info.borrow();
+            let default_base_mode = self
+                .default_mode_info
+                .base_mode
+                .unwrap_or(self.default_mode_info.mode);
             connected_clients
                 .iter()
                 .map(|c| {
-                    let mode = mode_info.get(c).unwrap_or(&self.default_mode_info).mode;
-                    (*c, mode)
+                    let info = mode_info.get(c).unwrap_or(&self.default_mode_info);
+                    (*c, info.mode, info.base_mode.unwrap_or(default_base_mode))
                 })
                 .collect()
         };
@@ -2480,10 +2484,11 @@ impl Tab {
                     stack_is_focused,
                     list.orientation == StackListOrientation::Horizontal,
                 );
-                for (client_id, client_mode) in &client_modes {
+                for &(client_id, mode, base_mode) in &client_modes {
                     pane_contents_and_ui.render_pane_frame(
-                        *client_id,
-                        *client_mode,
+                        client_id,
+                        mode,
+                        base_mode,
                         session_is_mirrored,
                         false,
                         true,

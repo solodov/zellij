@@ -4,9 +4,9 @@ use crate::panes::PaneId;
 use crate::tab::Pane;
 use crate::ui::boundaries::Boundaries;
 use crate::ui::pane_boundaries_frame::{
-    FrameParams, PaneTitleMode, PaneTitleStatus, StackListEntry,
+    acme_uses_command_colors, FrameParams, PaneTitleMode, PaneTitleStatus, StackListEntry,
 };
-use crate::{is_acme_command_mode, ClientId};
+use crate::ClientId;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use zellij_utils::data::{client_slot_to_colors, BorderStyle, InputMode, PaletteColor, Style};
@@ -412,10 +412,12 @@ impl<'a> PaneContentsAndUi<'a> {
         self.output
             .add_post_vte_instruction_to_client(client_id, &vte_output);
     }
+    /// Render the frame for this client. The base mode distinguishes a temporary lock in Acme titles.
     pub fn render_pane_frame(
         &mut self,
         client_id: ClientId,
         client_mode: InputMode,
+        client_base_mode: InputMode,
         session_is_mirrored: bool,
         pane_is_floating: bool,
         pane_is_selectable: bool,
@@ -482,7 +484,7 @@ impl<'a> PaneContentsAndUi<'a> {
                 && self.acme_title
                 && !self.should_draw_pane_frames
                 && !self.blank_title
-                && is_acme_command_mode(mode) =>
+                && acme_uses_command_colors(mode, client_base_mode) =>
             {
                 PaneTitleMode::Command
             },

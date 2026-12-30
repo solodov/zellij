@@ -99,10 +99,15 @@ keybinds clear-defaults=true {
             };
             zellij.wait_until("the Find prompt is active", find);
             zellij.send_stdin(b"\x14\x18");
-            zellij.wait_until("the temporary lock suspends Find", |grid| {
+            let locked = zellij.wait_until("the temporary lock suspends Find", |grid| {
                 grid.contains("■ Pane #1")
-                    && grid.cell_style(1, 0).background == Some(AnsiCode::RgbCode((0xe4, 0xf6, 0xd3)))
+                    && grid.cell_style(1, 0).background
+                        == Some(AnsiCode::RgbCode((0xe1, 0xea, 0xff)))
             });
+            assert_eq!(
+                locked.cell_style(1, 1).background,
+                Some(AnsiCode::RgbCode((0xe1, 0xea, 0xff)))
+            );
             zellij.send_stdin(&keys::ESC);
             zellij.wait_until("canceling the lock resumes the same Find", find);
         }
@@ -113,4 +118,45 @@ keybinds clear-defaults=true {
         zellij.send_stdin(&keys::ENTER);
         zellij.wait_for_main_client_to_exit();
     }
+}
+
+#[test]
+fn returning_to_locked_as_the_base_mode_restores_the_usual_colors() {
+    let mut zellij = TestRunner::new(TERMINAL_SIZE)
+        .with_config(
+            r#"
+default_mode "locked"
+keybinds clear-defaults=true {
+    shared {
+        bind "Ctrl q" { Quit; }
+    }
+    locked {
+        bind "Ctrl t" { SwitchToMode "Tmux"; }
+    }
+    tmux {
+        bind "Ctrl x" { SwitchToMode "Locked"; }
+    }
+}
+"#,
+        )
+        .start();
+    zellij.expect_pty_spawn().output(b"ready");
+    let normal_colors = |grid: &zellij_integration_tests::GridSnapshot| {
+        grid.cell_style(1, 0).background == Some(AnsiCode::RgbCode((0xe4, 0xf6, 0xd3)))
+            && grid.cell_style(1, 1).background == Some(AnsiCode::RgbCode((0xdd, 0xf7, 0xff)))
+    };
+    zellij.wait_until("the session starts Locked with normal colors", |grid| {
+        grid.contains("ready") && normal_colors(grid)
+    });
+    zellij.send_stdin(&keys::ctrl('t'));
+    zellij.wait_until("the prefix turns both bars blue", |grid| {
+        let blue = Some(AnsiCode::RgbCode((0xe1, 0xea, 0xff)));
+        grid.cell_style(1, 0).background == blue && grid.cell_style(1, 1).background == blue
+    });
+    zellij.send_stdin(&keys::ctrl('x'));
+    zellij.wait_until(
+        "returning to base Locked is not a temporary lock",
+        normal_colors,
+    );
+    zellij.quit();
 }

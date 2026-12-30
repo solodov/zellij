@@ -279,10 +279,15 @@ pub(crate) fn is_acme_command_mode(mode: InputMode) -> bool {
     )
 }
 
+/// A deliberate lock is distinct from Locked as the unlock-first base mode.
+fn is_temporary_lock(mode: InputMode, base_mode: InputMode) -> bool {
+    mode == InputMode::Locked && base_mode != InputMode::Locked
+}
+
 /// Pane-local search must not consume keys during a command or a deliberate lock.
 /// Unlock-first users have Locked as their base mode, so that is not a temporary lock.
 fn mode_suspends_pane_search(mode: InputMode, base_mode: InputMode) -> bool {
-    is_acme_command_mode(mode) || (mode == InputMode::Locked && base_mode != InputMode::Locked)
+    is_acme_command_mode(mode) || is_temporary_lock(mode, base_mode)
 }
 
 impl From<&ServerInstruction> for ServerContext {

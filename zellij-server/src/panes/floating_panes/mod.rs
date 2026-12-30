@@ -724,12 +724,12 @@ impl FloatingPanes {
                 pane_contents_and_ui.set_live_views(self.live_views.clone());
             }
             for client_id in &connected_clients {
-                let client_mode = self
+                let (client_mode, client_base_mode) = self
                     .mode_info
                     .borrow()
                     .get(client_id)
-                    .map(|mode_info| mode_info.mode)
-                    .unwrap_or(self.default_mode);
+                    .map(|info| (info.mode, info.base_mode.unwrap_or(self.default_mode)))
+                    .unwrap_or((self.default_mode, self.default_mode));
                 let is_floating = true;
                 let skip_frame = no_ui_fullscreen
                     || (pane_is_regular_fullscreen
@@ -744,6 +744,7 @@ impl FloatingPanes {
                         pane_contents_and_ui.render_pane_frame(
                             *client_id,
                             client_mode,
+                            client_base_mode,
                             self.session_is_mirrored,
                             is_floating,
                             pane_is_selectable,

@@ -2029,12 +2029,12 @@ impl TiledPanes {
                 }
                 pane_contents_and_ui.set_blank_title(reserved_rows_for_pane > 0);
                 for client_id in &connected_clients {
-                    let client_mode = self
+                    let (client_mode, client_base_mode) = self
                         .mode_info
                         .borrow()
                         .get(client_id)
-                        .map(|mode_info| mode_info.mode)
-                        .unwrap_or(self.default_mode);
+                        .map(|info| (info.mode, info.base_mode.unwrap_or(self.default_mode)))
+                        .unwrap_or((self.default_mode, self.default_mode));
                     let err_context =
                         || format!("failed to render tiled panes for client {client_id}");
                     if let PaneId::Plugin(..) = kind {
@@ -2059,6 +2059,7 @@ impl TiledPanes {
                             pane_contents_and_ui.render_pane_frame(
                                 *client_id,
                                 client_mode,
+                                client_base_mode,
                                 self.session_is_mirrored,
                                 is_floating,
                                 pane_is_selectable,
@@ -2075,6 +2076,7 @@ impl TiledPanes {
                             pane_contents_and_ui.render_pane_frame(
                                 *client_id,
                                 client_mode,
+                                client_base_mode,
                                 self.session_is_mirrored,
                                 is_floating,
                                 pane_is_selectable,
@@ -2227,16 +2229,17 @@ impl TiledPanes {
                 );
                 pane_contents_and_ui.force_render_frame();
                 for client_id in &connected_clients {
-                    let client_mode = self
+                    let (client_mode, client_base_mode) = self
                         .mode_info
                         .borrow()
                         .get(client_id)
-                        .map(|info| info.mode)
-                        .unwrap_or_default();
+                        .map(|info| (info.mode, info.base_mode.unwrap_or(self.default_mode)))
+                        .unwrap_or((InputMode::default(), self.default_mode));
                     pane_contents_and_ui
                         .render_pane_frame(
                             *client_id,
                             client_mode,
+                            client_base_mode,
                             self.session_is_mirrored,
                             false,
                             pane_is_selectable,

@@ -105,7 +105,7 @@ use crate::panes::terminal_character::{AnsiCode, RcCharacterStyles, TerminalChar
 use crate::panes::terminal_pane::{BRACKETED_PASTE_BEGIN, BRACKETED_PASTE_END};
 use crate::session_layout_metadata::{PaneLayoutMetadata, SessionLayoutMetadata};
 use crate::ui::pane_boundaries_frame::{
-    append_title_text, apply_attention_colors, ACME_COMMAND_BACKGROUND,
+    acme_uses_command_colors, append_title_text, apply_attention_colors, ACME_COMMAND_BACKGROUND,
     ACME_COMMAND_FOREGROUND, ACME_INACTIVE_COMMAND_FOREGROUND, TITLE_EDIT_CARET,
 };
 
@@ -240,9 +240,9 @@ fn acme_tab_drag_exceeded_threshold(start: Position, current: Position) -> bool 
     line_delta > ACME_TAB_DRAG_THRESHOLD || column_delta > ACME_TAB_DRAG_THRESHOLD
 }
 
-fn acme_tab_bar_style(active: bool, input_mode: Option<InputMode>) -> RcCharacterStyles {
-    let is_command_mode = input_mode.is_some_and(is_acme_command_mode);
-    let (background, active_foreground, inactive_foreground) = if is_command_mode {
+fn acme_tab_bar_style(active: bool, mode: InputMode, base_mode: InputMode) -> RcCharacterStyles {
+    let use_command_colors = acme_uses_command_colors(mode, base_mode);
+    let (background, active_foreground, inactive_foreground) = if use_command_colors {
         (
             ACME_COMMAND_BACKGROUND,
             ACME_COMMAND_FOREGROUND,
@@ -6425,27 +6425,10 @@ impl Screen {
         if !self.acme_tab_bar_enabled() {
             return Ok(());
         }
-        let err_context = || "failed to render Acme tab bar".to_string();
         for client_id in self.active_tab_ids.keys().copied() {
-            if self.watcher_clients.contains_key(&client_id) {
-                continue;
+            if !self.watcher_clients.contains_key(&client_id) {
+                self.render_acme_tab_bar_for_client(output, client_id)?;
             }
-            let size = self.size_for_client(Some(client_id));
-            if size.rows == 0 || size.cols == 0 {
-                continue;
-            }
-            let active_tab_id = self.active_tab_ids.get(&client_id).copied();
-            let input_mode = self.get_client_input_mode(client_id);
-            let tab_id_being_renamed = self.rename_tab_targets.get(&client_id).copied();
-            let chunk = self.acme_tab_bar_chunk(
-                size.cols,
-                active_tab_id,
-                tab_id_being_renamed,
-                input_mode,
-            );
-            output
-                .add_character_chunks_to_client(client_id, vec![chunk], Some(ACME_TAB_BAR_Z_INDEX))
-                .with_context(err_context)?;
         }
         Ok(())
     }
@@ -6458,19 +6441,23 @@ impl Screen {
         if !self.acme_tab_bar_enabled() {
             return Ok(());
         }
-        let err_context = || "failed to render Acme tab bar for watcher".to_string();
+        let err_context = || format!("failed to render Acme tab bar for client {client_id}");
         let size = self.size_for_client(Some(client_id));
         if size.rows == 0 || size.cols == 0 {
             return Ok(());
         }
         let active_tab_id = self.active_tab_ids.get(&client_id).copied();
-        let input_mode = self.get_client_input_mode(client_id);
+        let (input_mode, base_mode) = self.current_mode_for_client(client_id);
+        let base_mode = base_mode
+            .or(self.default_mode_info.base_mode)
+            .unwrap_or(self.default_mode_info.mode);
         let tab_id_being_renamed = self.rename_tab_targets.get(&client_id).copied();
         let chunk = self.acme_tab_bar_chunk(
             size.cols,
             active_tab_id,
             tab_id_being_renamed,
             input_mode,
+            base_mode,
         );
         output
             .add_character_chunks_to_client(client_id, vec![chunk], Some(ACME_TAB_BAR_Z_INDEX))
@@ -6482,11 +6469,12 @@ impl Screen {
         cols: usize,
         active_tab_id: Option<usize>,
         tab_id_being_renamed: Option<usize>,
-        input_mode: Option<InputMode>,
+        input_mode: InputMode,
+        base_mode: InputMode,
     ) -> CharacterChunk {
-        let normal_style = acme_tab_bar_style(false, input_mode);
-        let active_style = acme_tab_bar_style(true, input_mode);
-        let tab_id_being_renamed = (input_mode == Some(InputMode::RenameTab))
+        let normal_style = acme_tab_bar_style(false, input_mode, base_mode);
+        let active_style = acme_tab_bar_style(true, input_mode, base_mode);
+        let tab_id_being_renamed = (input_mode == InputMode::RenameTab)
             .then_some(tab_id_being_renamed.or(active_tab_id))
             .flatten();
         let mut row = vec![];

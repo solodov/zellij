@@ -1586,14 +1586,20 @@ fn acme_command_color_does_not_change_title_text_or_move_scrollback() {
     let offset = tab.get_pane_with_id(focused).unwrap().scroll_position().0;
     assert!(offset > 0);
 
-    for (mode, blue) in [
-        (InputMode::Scroll, false),
-        (InputMode::Tmux, true),
-        (InputMode::Resize, true),
-        (InputMode::Scroll, false),
+    for (mode, base_mode, blue) in [
+        (InputMode::Scroll, InputMode::Normal, false),
+        (InputMode::Tmux, InputMode::Normal, true),
+        (InputMode::Resize, InputMode::Normal, true),
+        (InputMode::Locked, InputMode::Normal, true),
+        (InputMode::Locked, InputMode::Locked, false),
+        (InputMode::Scroll, InputMode::Normal, false),
     ] {
         tab.change_mode_info(
-            ModeInfo { mode, ..Default::default() },
+            ModeInfo {
+                mode,
+                base_mode: Some(base_mode),
+                ..Default::default()
+            },
             client_id,
         );
         tab.set_force_render();
