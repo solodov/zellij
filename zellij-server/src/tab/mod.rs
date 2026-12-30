@@ -71,7 +71,7 @@ use crate::{
     plugins::PluginInstruction,
     pty::{ClientTabIndexOrPaneId, PtyInstruction, VteBytes},
     thread_bus::ThreadSenders,
-    ClientId, ServerInstruction,
+    ClientId,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -506,7 +506,7 @@ pub(crate) struct Tab {
     should_clear_display_before_rendering: bool,
     mode_info: Rc<RefCell<HashMap<ClientId, ModeInfo>>>,
     default_mode_info: ModeInfo,
-    search_return_modes: HashMap<ClientId, InputMode>,
+    tmux_return_modes: HashMap<ClientId, InputMode>,
     pub style: Style,
     connected_clients: Rc<RefCell<HashSet<ClientId>>>,
     pane_frame_style: PaneFrameStyle,
@@ -593,6 +593,13 @@ pub(crate) struct Tab {
     tab_visible: bool,
     popups: HashMap<ClientId, Vec<popup::Popup>>,
     live_views: crate::pane_mirror::SharedLiveViews,
+}
+
+/// Input behavior to restore when a terminal pane's search regains focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaneSearchMode {
+    pub(crate) input_mode: InputMode,
+    pub(crate) return_mode: InputMode,
 }
 
 // FIXME: Use a struct that has a pane_type enum, to reduce all of the duplication
@@ -1060,6 +1067,10 @@ pub trait Pane {
     }
     /// Start an editable regex search from the current viewport.
     fn start_find(&mut self) {}
+    fn pane_search_mode(&self) -> Option<PaneSearchMode> {
+        None
+    }
+    fn set_pane_search_mode(&mut self, _mode: PaneSearchMode) {}
     fn update_search_term(&mut self, _needle: &str) {
         // No-op by default (only terminal-panes currently have search capability)
     }
@@ -1457,7 +1468,7 @@ impl Tab {
             style,
             mode_info,
             default_mode_info,
-            search_return_modes: HashMap::new(),
+            tmux_return_modes: HashMap::new(),
             pane_frame_style,
             hidden_bars: HiddenBars::default(),
             auto_layout,
@@ -3124,20 +3135,17 @@ impl Tab {
         Ok(())
     }
 
-    /// Track the mode underneath search, including when the user enters it via the Tmux prefix.
     pub fn change_mode_info(&mut self, mode_info: ModeInfo, client_id: ClientId) {
-        let uses_return_mode = |mode| {
-            matches!(mode, InputMode::Tmux | InputMode::EnterSearch | InputMode::Search)
-        };
-        if uses_return_mode(mode_info.mode) {
+        // Find can be invoked from Tmux mode, but Escape must return past the command prefix.
+        if mode_info.mode == InputMode::Tmux {
             let previous = self
                 .get_client_input_mode(client_id)
                 .unwrap_or(self.default_mode_info.mode);
-            if !uses_return_mode(previous) {
-                self.search_return_modes.insert(client_id, previous);
+            if previous != InputMode::Tmux {
+                self.tmux_return_modes.insert(client_id, previous);
             }
         } else {
-            self.search_return_modes.remove(&client_id);
+            self.tmux_return_modes.remove(&client_id);
         }
         self.mode_info.borrow_mut().insert(client_id, mode_info);
     }
@@ -3168,7 +3176,7 @@ impl Tab {
         }
         let was_dimmed = self.dimmed_clients.contains(&client_id);
         self.mode_info.borrow_mut().remove(&client_id);
-        self.search_return_modes.remove(&client_id);
+        self.tmux_return_modes.remove(&client_id);
         self.connected_clients.borrow_mut().remove(&client_id);
         self.mouse_help_text_visible.remove(&client_id);
         self.acme_hover_help.remove(&client_id);
@@ -3227,7 +3235,7 @@ impl Tab {
             .borrow_mut()
             .remove(&client_id)
             .unwrap_or_else(|| self.default_mode_info.clone());
-        self.search_return_modes.remove(&client_id);
+        self.tmux_return_modes.remove(&client_id);
         self.connected_clients.borrow_mut().remove(&client_id);
         self.acme_context_menus.remove(&client_id);
         self.acme_hover_help.remove(&client_id);
@@ -5951,7 +5959,6 @@ impl Tab {
             )
         };
 
-        self.clear_search(client_id);
         self.clear_hover_help_for_keyboard_input(client_id);
         let pane_id = if self.floating_panes.panes_are_visible() {
             self.floating_panes
@@ -9170,11 +9177,64 @@ impl Tab {
         self.tiled_panes.panes_to_hide_count()
     }
 
-    /// Capture the active pane's search origin before switching the client to query entry.
+    /// Start a new Find query, retaining the pane's original return mode if it was searching.
     pub fn start_find(&mut self, client_id: ClientId) {
+        self.set_active_pane_search_mode(client_id, InputMode::EnterSearch);
         if let Some(pane) = self.get_active_pane_or_floating_pane_mut(client_id) {
             pane.start_find();
         }
+    }
+
+    pub(crate) fn active_pane_search_mode(&self, client_id: ClientId) -> Option<PaneSearchMode> {
+        self.get_active_pane(client_id)?.pane_search_mode()
+    }
+
+    /// Remember the pane's search mode independently of which pane currently receives keys.
+    pub(crate) fn set_active_pane_search_mode(&mut self, client_id: ClientId, input_mode: InputMode) {
+        let return_mode = if let Some(search) = self.active_pane_search_mode(client_id) {
+            search.return_mode
+        } else {
+            let previous = self
+                .tmux_return_modes
+                .get(&client_id)
+                .copied()
+                .or_else(|| self.get_client_input_mode(client_id))
+                .unwrap_or(self.default_mode_info.mode);
+            if matches!(
+                previous,
+                InputMode::EnterSearch | InputMode::Search | InputMode::Tmux
+            ) {
+                // A dragged Look can start a search in a different pane than the old search.
+                if self.active_pane_is_scrolled(client_id) {
+                    InputMode::Scroll
+                } else {
+                    self.default_mode_info
+                        .base_mode
+                        .unwrap_or(self.default_mode_info.mode)
+                }
+            } else {
+                previous
+            }
+        };
+        if let Some(pane) = self.get_active_pane_or_floating_pane_mut(client_id) {
+            pane.set_pane_search_mode(PaneSearchMode {
+                input_mode,
+                return_mode,
+            });
+        }
+    }
+
+    /// Update the tab immediately for mouse input; Screen also updates the session's input mode.
+    pub(super) fn set_local_pane_input_mode(&mut self, client_id: ClientId, input_mode: InputMode) {
+        let mut mode_info = self
+            .mode_info
+            .borrow()
+            .get(&client_id)
+            .cloned()
+            .unwrap_or_else(|| self.default_mode_info.clone());
+        mode_info.mode = input_mode;
+        self.change_mode_info(mode_info, client_id);
+        self.mark_active_pane_for_rerender(client_id);
     }
 
     pub fn update_search_term(&mut self, buf: Vec<u8>, client_id: ClientId) -> Result<()> {
@@ -9220,53 +9280,23 @@ impl Tab {
         }
     }
 
-    /// Leave Find or Look. Scroll keeps the match's viewport; other modes resume live output.
-    pub fn cancel_search(
-        &mut self,
-        client_id: ClientId,
-        completion: Option<NotificationEnd>,
-    ) -> Result<()> {
-        let mut mode_info = self
-            .mode_info
-            .borrow()
-            .get(&client_id)
-            .cloned()
-            .unwrap_or_else(|| self.default_mode_info.clone());
-        if !matches!(mode_info.mode, InputMode::EnterSearch | InputMode::Search) {
-            return Ok(());
-        }
-        let return_mode = self
-            .search_return_modes
-            .get(&client_id)
-            .copied()
-            .unwrap_or_else(|| mode_info.base_mode.unwrap_or(self.default_mode_info.mode));
+    /// Cancel only the focused pane's search and return the input mode Screen should apply.
+    /// Scroll keeps the match's viewport; other modes resume live output.
+    pub fn cancel_search(&mut self, client_id: ClientId) -> Result<Option<InputMode>> {
+        let Some(search) = self.active_pane_search_mode(client_id) else {
+            return Ok(None);
+        };
         self.clear_search(client_id);
-        if return_mode != InputMode::Scroll {
+        if search.return_mode != InputMode::Scroll {
             self.scroll_active_terminal_to_bottom(client_id)?;
         }
-        mode_info.mode = return_mode;
-        self.change_mode_info(mode_info, client_id);
-        self.mark_active_pane_for_rerender(client_id);
-        self.update_input_modes()?;
-        self.senders
-            .send_to_server(ServerInstruction::ChangeMode(
-                client_id,
-                return_mode,
-                completion,
-            ))
-            .context("failed to restore the input mode after pane search")
+        self.set_local_pane_input_mode(client_id, search.return_mode);
+        Ok(Some(search.return_mode))
     }
 
     /// Clear the search without moving the viewport. At the live end, resume buffered output.
-    pub fn clear_search(&mut self, client_id: ClientId) {
-        if let Some(pane_id) = self.get_active_pane_id(client_id) {
-            self.clear_search_in_pane(pane_id);
-        }
-    }
-
-    /// Clear a pane's search even after focus has moved to a different pane.
-    pub(crate) fn clear_search_in_pane(&mut self, pane_id: PaneId) {
-        let Some(pane) = self.get_pane_with_id_mut(pane_id) else {
+    fn clear_search(&mut self, client_id: ClientId) {
+        let Some(pane) = self.get_active_pane_or_floating_pane_mut(client_id) else {
             return;
         };
         pane.clear_search();

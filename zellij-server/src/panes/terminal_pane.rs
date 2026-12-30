@@ -13,7 +13,7 @@ use crate::panes::{
 };
 use crate::pty::VteBytes;
 use crate::route::NotificationEnd;
-use crate::tab::{AdjustedInput, GuestChoiceIndicator, Pane};
+use crate::tab::{AdjustedInput, GuestChoiceIndicator, Pane, PaneSearchMode};
 use crate::vt_parser;
 use crate::ClientId;
 use std::cell::RefCell;
@@ -166,6 +166,7 @@ pub struct TerminalPane {
     exclude_from_sync: bool,
     fake_cursor_locations: HashSet<(usize, usize)>, // (x, y) - these hold a record of previous fake cursors which we need to clear on render
     search_term: String,
+    search_mode: Option<PaneSearchMode>,
     is_held: Option<(Option<i32>, IsFirstRun, RunCommand)>, // a "held" pane means that its command has either exited and the pane is waiting for a
     // possible user instruction to be re-run, or that the command has not yet been run
     banner: Option<String>, // a banner to be rendered inside this TerminalPane, used for panes
@@ -871,6 +872,7 @@ impl Pane for TerminalPane {
         self.pending_pty_input.clear();
         self.forward_paused = false;
         self.search_term.clear();
+        self.search_mode = None;
         self.grid.reset_for_recovery();
         self.set_should_render(true);
     }
@@ -1262,6 +1264,14 @@ impl Pane for TerminalPane {
         self.set_should_render(true);
     }
 
+    fn pane_search_mode(&self) -> Option<PaneSearchMode> {
+        self.search_mode
+    }
+
+    fn set_pane_search_mode(&mut self, mode: PaneSearchMode) {
+        self.search_mode = Some(mode);
+    }
+
     fn update_search_term(&mut self, needle: &str) {
         match needle {
             TERMINATING_STRING => {
@@ -1326,6 +1336,7 @@ impl Pane for TerminalPane {
     fn clear_search(&mut self) {
         self.grid.clear_search();
         self.search_term.clear();
+        self.search_mode = None;
         self.set_should_render(true);
     }
     fn is_alternate_mode_active(&self) -> bool {
@@ -1837,6 +1848,7 @@ impl TerminalPane {
             exclude_from_sync: false,
             fake_cursor_locations: HashSet::new(),
             search_term: String::new(),
+            search_mode: None,
             is_held: None,
             banner: None,
             initial_contents: None,

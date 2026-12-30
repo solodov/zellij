@@ -1672,18 +1672,14 @@ fn cancel_search_restores_the_original_mode_and_its_viewport_behavior() {
         let match_offset = tab.get_pane_with_id(pane_id).unwrap().scroll_position().0;
         assert!(match_offset > 1);
         // Moving from query entry to match navigation must not overwrite the original mode.
+        tab.set_active_pane_search_mode(client_id, InputMode::Search);
         tab.change_mode_info(mode_info(InputMode::Search), client_id);
         tab.handle_pty_bytes(1, b"live output\r\n".to_vec())
             .unwrap();
-        let (to_server, server_events) = channels::unbounded();
-        tab.senders.to_server = Some(SenderWithContext::new(to_server));
 
-        tab.cancel_search(client_id, None).unwrap();
+        assert_eq!(tab.cancel_search(client_id).unwrap(), Some(origin));
         assert_eq!(tab.get_client_input_mode(client_id), Some(origin));
-        assert!(matches!(
-            server_events.try_recv().unwrap().0,
-            crate::ServerInstruction::ChangeMode(1, mode, None) if mode == origin
-        ));
+        assert_eq!(tab.active_pane_search_mode(client_id), None);
         let pane = tab.get_pane_with_id(pane_id).unwrap();
         if origin == InputMode::Scroll {
             assert_eq!(pane.scroll_position().0, match_offset);

@@ -3028,44 +3028,127 @@ fn mouse_clicks_and_drags_do_not_change_pane_groups() {
 }
 
 #[test]
-fn moving_focus_ends_find_in_the_original_pane() {
+fn switching_panes_resumes_each_search_without_resetting_its_match() {
     for use_mouse in [true, false] {
         let mut screen = create_named_acme_tab_bar_screen(Size { cols: 120, rows: 24 }, &["tab"]);
         let client_id = 1;
         let source = PaneId::Terminal(1);
         let target = PaneId::Terminal(2);
-        {
+        let (source_click, target_click) = {
             let tab = screen.get_active_tab_mut(client_id).unwrap();
             tab.horizontal_split(target, None, client_id, None, None).unwrap();
             tab.move_focus_up(client_id).unwrap();
-            tab.handle_pty_bytes(1, b"needle\r\n".to_vec()).unwrap();
-        }
-        assert_eq!(screen.get_active_pane_id(&client_id), Some(source));
-        screen.change_mode(InputMode::EnterSearch, Some(InputMode::Normal), client_id).unwrap();
-        let target_content = {
-            let tab = screen.get_active_tab_mut(client_id).unwrap();
-            tab.update_search_term(b"needle".to_vec(), client_id).unwrap();
-            assert!(tab.get_pane_with_id(source).unwrap().is_scrolled());
-            let pane = tab.get_pane_with_id(target).unwrap();
-            Position::new((pane.get_content_y() + 1) as i32, (pane.get_content_x() + 2) as u16)
+            let output = format!("alpha old\r\n{}alpha new\r\n", "filler\r\n".repeat(40));
+            tab.handle_pty_bytes(1, output.into_bytes()).unwrap();
+            tab.handle_pty_bytes(2, b"beta\r\n".to_vec()).unwrap();
+            let content = |pane_id| {
+                let pane = tab.get_pane_with_id(pane_id).unwrap();
+                Position::new((pane.get_content_y() + 1) as i32, (pane.get_content_x() + 2) as u16)
+            };
+            (content(source), content(target))
         };
-        assert!(screen.focused_pane_owns_search(client_id));
-
-        if use_mouse {
-            screen.handle_mouse_event(MouseEvent::new_left_press_event(target_content), client_id);
-        } else {
-            screen.get_active_tab_mut(client_id).unwrap().move_focus_down(client_id).unwrap();
+        let focus = |screen: &mut Screen, pane_id: PaneId| {
+            if use_mouse {
+                let position = if pane_id == source { source_click } else { target_click };
+                screen.handle_mouse_event(MouseEvent::new_left_press_event(position), client_id);
+                screen.handle_mouse_event(MouseEvent::new_left_release_event(position), client_id);
+            } else {
+                let tab = screen.get_active_tab_mut(client_id).unwrap();
+                if pane_id == source {
+                    tab.move_focus_up(client_id).unwrap();
+                } else {
+                    tab.move_focus_down(client_id).unwrap();
+                }
+            }
             screen.render(None).unwrap();
+            assert_eq!(screen.get_active_pane_id(&client_id), Some(pane_id));
+        };
+        screen.change_mode(InputMode::EnterSearch, Some(InputMode::Normal), client_id).unwrap();
+        screen.render(None).unwrap();
+        assert!(screen.focused_pane_owns_search(client_id));
+        let match_offset = {
+            let tab = screen.get_active_tab_mut(client_id).unwrap();
+            tab.update_search_term(b"alpha".to_vec(), client_id).unwrap();
+            tab.search_up(client_id);
+            let offset = tab.get_pane_with_id(source).unwrap().scroll_position().0;
+            assert!(offset > 0);
+            offset
+        };
+
+        focus(&mut screen, target);
+        assert_eq!(screen.current_mode_for_client(client_id).0, InputMode::Normal);
+        assert!(!screen.focused_pane_owns_search(client_id));
+        let tab = screen.get_active_tab(client_id).unwrap();
+        assert_eq!(tab.get_pane_with_id(source).unwrap().scroll_position().0, match_offset);
+        assert!(tab.get_pane_with_id(source).unwrap().pane_search_mode().is_some());
+
+        screen.change_mode(InputMode::EnterSearch, Some(InputMode::Normal), client_id).unwrap();
+        screen.get_active_tab_mut(client_id).unwrap()
+            .update_search_term(b"beta".to_vec(), client_id).unwrap();
+        screen.change_mode(InputMode::Search, Some(InputMode::Normal), client_id).unwrap();
+
+        focus(&mut screen, source);
+        assert_eq!(screen.current_mode_for_client(client_id).0, InputMode::EnterSearch);
+        assert!(screen.focused_pane_owns_search(client_id));
+        {
+            let tab = screen.get_active_tab_mut(client_id).unwrap();
+            assert_eq!(tab.get_pane_with_id(source).unwrap().scroll_position().0, match_offset);
+            tab.search_down(client_id);
+            assert!(tab.get_pane_with_id(source).unwrap().scroll_position().0 < match_offset);
         }
 
-        assert_eq!(screen.get_active_pane_id(&client_id), Some(target));
+        focus(&mut screen, target);
+        assert_eq!(screen.current_mode_for_client(client_id).0, InputMode::Search);
+        assert!(screen.focused_pane_owns_search(client_id));
+        let mode = screen.get_active_tab_mut(client_id).unwrap().cancel_search(client_id).unwrap();
+        screen.apply_pane_input_mode(client_id, mode.unwrap(), None).unwrap();
         assert_eq!(screen.current_mode_for_client(client_id).0, InputMode::Normal);
-        assert!(!screen.search_panes.contains_key(&client_id));
+        assert!(!screen.focused_pane_owns_search(client_id));
+
+        focus(&mut screen, source);
+        assert_eq!(screen.current_mode_for_client(client_id).0, InputMode::EnterSearch);
+        assert!(screen.focused_pane_owns_search(client_id));
         let tab = screen.get_active_tab(client_id).unwrap();
-        assert_eq!(tab.get_client_input_mode(client_id), Some(InputMode::Normal));
-        assert!(!tab.get_pane_with_id(source).unwrap().is_scrolled());
-        assert!(!tab.get_pane_with_id(target).unwrap().is_scrolled());
+        assert!(tab.get_pane_with_id(target).unwrap().pane_search_mode().is_none());
     }
+}
+
+#[test]
+fn search_survives_a_tab_switch_and_still_cancels_to_scroll() {
+    let mut screen = create_named_acme_tab_bar_screen(Size { cols: 120, rows: 24 }, &["A", "B"]);
+    let client_id = 1;
+    let base_mode = Some(InputMode::Normal);
+    screen.go_to_tab(1, client_id).unwrap();
+    screen.change_mode(InputMode::Scroll, base_mode, client_id).unwrap();
+    let source = screen.get_active_pane_id(&client_id).unwrap();
+    {
+        let tab = screen.get_active_tab_mut(client_id).unwrap();
+        let output = format!("needle\r\n{}", "filler\r\n".repeat(40));
+        tab.handle_pty_bytes(1, output.into_bytes()).unwrap();
+        tab.scroll_active_terminal_up(client_id);
+    }
+    screen.change_mode(InputMode::EnterSearch, base_mode, client_id).unwrap();
+    let match_offset = {
+        let tab = screen.get_active_tab_mut(client_id).unwrap();
+        tab.update_search_term(b"needle".to_vec(), client_id).unwrap();
+        tab.get_pane_with_id(source).unwrap().scroll_position().0
+    };
+    assert!(match_offset > 1);
+
+    screen.change_mode(InputMode::Tmux, base_mode, client_id).unwrap();
+    screen.go_to_tab(2, client_id).unwrap();
+    screen.change_mode(InputMode::Normal, base_mode, client_id).unwrap();
+    screen.render(None).unwrap();
+    assert_eq!(screen.current_mode_for_client(client_id).0, InputMode::Normal);
+
+    screen.go_to_tab(1, client_id).unwrap();
+    screen.render(None).unwrap();
+    // A shortcut's final SwitchToMode Normal must not discard the resumed Find session.
+    screen.change_mode(InputMode::Normal, base_mode, client_id).unwrap();
+    assert!(screen.focused_pane_owns_search(client_id));
+    let tab = screen.get_active_tab_mut(client_id).unwrap();
+    assert_eq!(tab.cancel_search(client_id).unwrap(), Some(InputMode::Scroll));
+    assert_eq!(tab.get_pane_with_id(source).unwrap().scroll_position().0, match_offset);
 }
 
 #[test]

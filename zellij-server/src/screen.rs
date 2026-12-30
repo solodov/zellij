@@ -2335,7 +2335,8 @@ pub(crate) struct Screen {
     tab_history: BTreeMap<ClientId, Vec<usize>>,
     pane_history: BTreeMap<ClientId, Vec<PaneId>>,
     mode_info: BTreeMap<ClientId, ModeInfo>,
-    search_panes: HashMap<ClientId, PaneId>,
+    // Last pane whose focus was reconciled with the client's input mode.
+    pane_search_focus: HashMap<ClientId, PaneId>,
     default_mode_info: ModeInfo, // TODO: restructure ModeInfo to prevent this duplication
     default_keybinds: SharedKeybinds,
     client_keybinds: BTreeMap<ClientId, SharedKeybinds>,
@@ -2802,7 +2803,7 @@ impl Screen {
             last_mouse_positions: HashMap::new(),
             rename_pane_targets: HashMap::new(),
             rename_tab_targets: HashMap::new(),
-            search_panes: HashMap::new(),
+            pane_search_focus: HashMap::new(),
             session_rename_drafts: HashMap::new(),
             default_mode_info: mode_info,
             pane_frame_style,
@@ -6230,7 +6231,7 @@ impl Screen {
         // when this job decides to render, it sends back the ScreenInstruction::RenderToClients
         // message, triggering our render_to_clients method which does the actual rendering
 
-        self.cancel_searches_on_focus_change()?;
+        self.sync_pane_search_on_focus()?;
         self.sync_nested_guest_fullscreen_state();
 
         let _ = self
@@ -7959,7 +7960,7 @@ impl Screen {
 
         self.set_client_dimmed(client_id, false, None);
         self.close_popup_for_client(client_id);
-        self.clear_client_search_pane(client_id);
+        self.pane_search_focus.remove(&client_id);
         self.rename_pane_targets.remove(&client_id);
         self.rename_tab_targets.remove(&client_id);
         self.session_rename_drafts.remove(&client_id);
@@ -9245,6 +9246,39 @@ impl Screen {
 
     pub fn change_mode(
         &mut self,
+        requested_mode: InputMode,
+        base_mode: Option<InputMode>,
+        client_id: ClientId,
+    ) -> Result<()> {
+        let (previous_mode, _) = self.current_mode_for_client(client_id);
+        let mut mode = requested_mode;
+        if let Ok(tab) = self.get_active_tab_mut(client_id) {
+            match requested_mode {
+                InputMode::EnterSearch if previous_mode != InputMode::EnterSearch => {
+                    tab.start_find(client_id);
+                },
+                InputMode::EnterSearch | InputMode::Search => {
+                    tab.set_active_pane_search_mode(client_id, requested_mode);
+                },
+                InputMode::Normal | InputMode::Locked | InputMode::Scroll => {
+                    // A focus shortcut can end with a switch to the base mode. If the new pane
+                    // has a search, leaving the shortcut prefix must resume it, not hide it.
+                    if let Some(search) = tab.active_pane_search_mode(client_id) {
+                        mode = search.input_mode;
+                    }
+                },
+                _ => {},
+            }
+        }
+        self.apply_mode(mode, base_mode, client_id)?;
+        if mode != requested_mode {
+            self.send_pane_input_mode(client_id, mode, None)?;
+        }
+        Ok(())
+    }
+
+    fn apply_mode(
+        &mut self,
         new_mode: InputMode,
         base_mode: Option<InputMode>,
         client_id: ClientId,
@@ -9255,7 +9289,6 @@ impl Screen {
             .get(&client_id)
             .cloned()
             .unwrap_or_else(|| self.default_mode_info.clone());
-        let previous_mode = mode_info.mode;
         mode_info.mode = new_mode;
         mode_info.base_mode = base_mode;
         let pending_session_rename = if new_mode == InputMode::RenameSession {
@@ -9276,22 +9309,6 @@ impl Screen {
             mode_info.session_name = Some(displayed_session_name);
         }
         mode_info.remote_client = self.client_location(client_id);
-
-        if matches!(new_mode, InputMode::EnterSearch | InputMode::Search) {
-            if new_mode == InputMode::EnterSearch && previous_mode != InputMode::EnterSearch {
-                active_tab!(self, client_id, |tab: &mut Tab| {
-                    // An Acme menu starts Find locally before requesting the input-mode change.
-                    if tab.get_client_input_mode(client_id) != Some(InputMode::EnterSearch) {
-                        tab.start_find(client_id);
-                    }
-                });
-            }
-            if !self.search_panes.contains_key(&client_id) {
-                self.set_search_pane_to_active(client_id);
-            }
-        } else {
-            self.clear_client_search_pane(client_id);
-        }
 
         if mode_info.mode != InputMode::RenameTab {
             self.rename_tab_targets.remove(&client_id);
@@ -9329,62 +9346,80 @@ impl Screen {
         Ok(())
     }
 
-    /// End a search when its pane loses focus, without moving the newly focused viewport.
-    fn cancel_searches_on_focus_change(&mut self) -> Result<()> {
-        let clients: Vec<_> = self
-            .search_panes
-            .iter()
-            .filter_map(|(&client_id, &pane_id)| {
-                (self.get_active_pane_id(&client_id) != Some(pane_id)).then_some(client_id)
-            })
-            .collect();
+    /// On a focus change, route keys to the destination pane's search without clearing the source.
+    fn sync_pane_search_on_focus(&mut self) -> Result<()> {
+        let clients: Vec<_> = self.active_tab_ids.keys().copied().collect();
         for client_id in clients {
-            let (_, base_mode) = self.current_mode_for_client(client_id);
-            let mode = if self.scroll_mode_sync && self.active_pane_is_scrolled(client_id) {
-                InputMode::Scroll
-            } else {
-                match base_mode.unwrap_or(self.default_mode_info.mode) {
-                    InputMode::EnterSearch | InputMode::Search => InputMode::Normal,
-                    mode => mode,
-                }
+            let active = self.get_active_pane_id(&client_id);
+            let previous = match active {
+                Some(pane_id) => self.pane_search_focus.insert(client_id, pane_id),
+                None => self.pane_search_focus.remove(&client_id),
             };
-            // Update the local modes before rendering the new pane and the server mode for keys.
-            self.change_mode(mode, base_mode, client_id)?;
-            self.bus
-                .senders
-                .send_to_server(ServerInstruction::ChangeMode(client_id, mode, None))
-                .context("failed to leave pane search after moving focus")?;
+            let (current_mode, base_mode) = self.current_mode_for_client(client_id);
+            let is_search_mode = matches!(current_mode, InputMode::EnterSearch | InputMode::Search);
+            if active == previous && !is_search_mode {
+                continue;
+            }
+            let search = self
+                .get_active_tab(client_id)
+                .ok()
+                .and_then(|tab| tab.active_pane_search_mode(client_id));
+            let mode = if let Some(search) = search {
+                search.input_mode
+            } else if is_search_mode {
+                if self.scroll_mode_sync && self.active_pane_is_scrolled(client_id) {
+                    InputMode::Scroll
+                } else {
+                    match base_mode.unwrap_or(self.default_mode_info.mode) {
+                        InputMode::EnterSearch | InputMode::Search => InputMode::Normal,
+                        mode => mode,
+                    }
+                }
+            } else {
+                continue;
+            };
+            if mode != current_mode {
+                self.apply_pane_input_mode(client_id, mode, None)?;
+            }
         }
         Ok(())
     }
 
-    fn set_search_pane_to_active(&mut self, client_id: ClientId) {
-        let Some(active_pane) = self.get_active_pane_id(&client_id) else {
-            return;
-        };
-        if self.search_panes.get(&client_id) != Some(&active_pane) {
-            self.clear_client_search_pane(client_id);
-            self.search_panes.insert(client_id, active_pane);
-        }
+    /// Apply a mode chosen by pane focus or a mouse gesture, without treating it as a new search.
+    fn apply_pane_input_mode(
+        &mut self,
+        client_id: ClientId,
+        mode: InputMode,
+        completion: Option<NotificationEnd>,
+    ) -> Result<()> {
+        let (_, base_mode) = self.current_mode_for_client(client_id);
+        self.apply_mode(mode, base_mode, client_id)?;
+        self.send_pane_input_mode(client_id, mode, completion)
     }
 
-    fn clear_client_search_pane(&mut self, client_id: ClientId) {
-        if let Some(pane_id) = self.search_panes.remove(&client_id) {
-            if let Some(tab) = self
-                .tabs
-                .values_mut()
-                .find(|tab| tab.has_pane_with_pid(&pane_id))
-            {
-                tab.clear_search_in_pane(pane_id);
-            }
-        }
+    fn send_pane_input_mode(
+        &self,
+        client_id: ClientId,
+        mode: InputMode,
+        completion: Option<NotificationEnd>,
+    ) -> Result<()> {
+        self.bus
+            .senders
+            .send_to_server(ServerInstruction::SyncPaneInputMode(
+                client_id, mode, completion,
+            ))
+            .context("failed to sync input mode with the focused pane")
     }
 
-    /// Reject pending search input that arrives after the client focuses another pane.
+    /// Ignore pending search actions if focus has moved or a command prefix is taking input.
     fn focused_pane_owns_search(&self, client_id: ClientId) -> bool {
-        self.search_panes
-            .get(&client_id)
-            .is_some_and(|pane_id| self.get_active_pane_id(&client_id) == Some(*pane_id))
+        let (mode, _) = self.current_mode_for_client(client_id);
+        self.get_active_tab(client_id).ok().is_some_and(|tab| {
+            tab.get_active_pane_id(client_id).as_ref() == self.pane_search_focus.get(&client_id)
+                && tab
+                    .active_pane_search_mode(client_id)
+                    .is_some_and(|search| search.input_mode == mode)
+        })
     }
 
     fn displayed_session_name(&self, client_id: ClientId) -> String {
@@ -9583,7 +9618,13 @@ impl Screen {
     // under unlock-first), so a client in another mode (Pane, Tab, Search, ...) is never
     // pulled out of it. See #638.
     fn sync_scroll_mode_on_focus(&mut self, client_id: ClientId) -> Result<()> {
-        if !self.scroll_mode_sync {
+        if !self.scroll_mode_sync
+            || self
+                .get_active_tab(client_id)
+                .ok()
+                .and_then(|tab| tab.active_pane_search_mode(client_id))
+                .is_some()
+        {
             return Ok(());
         }
         // base_mode is the default config reloads keep current; .mode is the fallback.
@@ -11227,8 +11268,8 @@ impl Screen {
             )
         }) {
             Ok(mut mouse_effect) => {
-                if mouse_effect.started_pane_search {
-                    self.set_search_pane_to_active(client_id);
+                if let Some(mode) = mouse_effect.pane_search_input_mode {
+                    self.apply_pane_input_mode(client_id, mode, None).non_fatal();
                 }
                 if let Some(pane_id) = mouse_effect.acme_pane_tab_drop {
                     match self.drop_acme_pane_on_tab_bar(pane_id, event.position, client_id) {
@@ -14818,12 +14859,13 @@ pub(crate) fn screen_thread_main(
                 }
             },
             ScreenInstruction::CancelPaneSearch(client_id, completion) => {
-                active_tab_and_connected_client_id!(
-                    screen,
-                    client_id,
-                    |tab: &mut Tab, client_id: ClientId| tab.cancel_search(client_id, completion), ?
-                );
-                screen.render(None)?;
+                if screen.focused_pane_owns_search(client_id) {
+                    let mode = screen.get_active_tab_mut(client_id)?.cancel_search(client_id)?;
+                    if let Some(mode) = mode {
+                        screen.apply_pane_input_mode(client_id, mode, completion)?;
+                    }
+                    screen.render(None)?;
+                }
             },
             ScreenInstruction::SearchToggleCaseSensitivity(
                 client_id,

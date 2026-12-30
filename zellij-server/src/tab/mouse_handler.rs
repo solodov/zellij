@@ -23,7 +23,7 @@ use crate::panes::{PaneId, TextPlumbPayload};
 use crate::plugins::PluginInstruction;
 use crate::pty::PtyInstruction;
 use crate::screen::{GuestModalOutcome, ScreenInstruction};
-use crate::{ClientId, ServerInstruction};
+use crate::ClientId;
 
 use super::{Pane, Tab, MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH};
 
@@ -87,7 +87,7 @@ pub struct MouseEffect {
     pub group_add: Option<PaneId>,
     pub ungroup: bool,
     pub suppress_scroll_mode_sync: bool,
-    pub(crate) started_pane_search: bool,
+    pub(crate) pane_search_input_mode: Option<InputMode>,
     pub open_context_menu: Option<ContextMenuRequest>,
     pub run_actions: Option<Vec<Action>>,
     pub(crate) acme_pane_tab_drop: Option<PaneId>,
@@ -1828,7 +1828,7 @@ impl MouseHandler {
         action: AcmeContextMenuAction,
         release_position: Position,
         client_id: ClientId,
-    ) -> Result<()> {
+    ) -> Result<Option<InputMode>> {
         match action {
             AcmeContextMenuAction::Put => {
                 if let Some(target_pane_id) =
@@ -1863,6 +1863,10 @@ impl MouseHandler {
                 {
                     if let Some(text) = Self::selected_or_word_for_menu(tab, menu, client_id) {
                         tab.focus_pane_with_id(target_pane_id, false, false, client_id)?;
+                        if tab.get_active_pane_id(client_id) != Some(target_pane_id) {
+                            return Ok(None);
+                        }
+                        tab.set_active_pane_search_mode(client_id, InputMode::Search);
                         let search_anchor_position = if target_pane_id == menu.pane_id {
                             menu.anchor_position
                         } else {
@@ -1876,7 +1880,7 @@ impl MouseHandler {
                                 client_id,
                             );
                         }
-                        Self::switch_client_to_search_mode(tab, client_id, InputMode::Search)?;
+                        return Ok(Some(InputMode::Search));
                     }
                 }
             },
@@ -1885,7 +1889,7 @@ impl MouseHandler {
                 tab.focus_pane_with_id(menu.pane_id, false, false, client_id)?;
                 if tab.get_active_pane_id(client_id) == Some(menu.pane_id) {
                     tab.start_find(client_id);
-                    Self::switch_client_to_search_mode(tab, client_id, InputMode::EnterSearch)?;
+                    return Ok(Some(InputMode::EnterSearch));
                 }
             },
             AcmeContextMenuAction::GoToDefinition => {
@@ -1909,37 +1913,7 @@ impl MouseHandler {
             },
             AcmeContextMenuAction::Cancel => {},
         }
-        Ok(())
-    }
-
-    /// Update the tab immediately so the title and mouse handling use the new mode before the
-    /// server propagates it to the client.
-    fn switch_client_to_search_mode(
-        tab: &mut Tab,
-        client_id: ClientId,
-        input_mode: InputMode,
-    ) -> Result<()> {
-        let default_mode = Self::default_client_input_mode(tab);
-        let mut mode_info = tab
-            .mode_info
-            .borrow()
-            .get(&client_id)
-            .cloned()
-            .unwrap_or_else(|| tab.default_mode_info.clone());
-        mode_info.mode = input_mode;
-        mode_info.base_mode = Some(default_mode);
-        tab.change_mode_info(mode_info, client_id);
-        tab.mark_active_pane_for_rerender(client_id);
-        tab.update_input_modes()?;
-        tab.senders
-            .send_to_server(ServerInstruction::ChangeMode(client_id, input_mode, None))
-            .context("failed to switch to search mode from the Acme pane menu")
-    }
-
-    fn default_client_input_mode(tab: &Tab) -> InputMode {
-        tab.default_mode_info
-            .base_mode
-            .unwrap_or(tab.default_mode_info.mode)
+        Ok(None)
     }
 
     fn selected_or_word_for_menu(
@@ -2321,17 +2295,13 @@ impl MouseHandler {
                 let action = menu.action_for_release(position);
                 let mut mouse_effect = MouseEffect::default();
                 if let Some(action) = action {
-                    Self::execute_acme_context_menu_action(tab, menu, action, position, client_id)
-                        .with_context(err_context)?;
-                    if matches!(
-                        action,
-                        AcmeContextMenuAction::Look | AcmeContextMenuAction::Find
-                    ) {
+                    let search_mode =
+                        Self::execute_acme_context_menu_action(tab, menu, action, position, client_id)
+                            .with_context(err_context)?;
+                    if let Some(search_mode) = search_mode {
+                        tab.set_local_pane_input_mode(client_id, search_mode);
                         mouse_effect = MouseEffect::state_changed().suppress_scroll_mode_sync();
-                        mouse_effect.started_pane_search = matches!(
-                            tab.get_client_input_mode(client_id),
-                            Some(InputMode::EnterSearch | InputMode::Search)
-                        );
+                        mouse_effect.pane_search_input_mode = Some(search_mode);
                     }
                 }
                 // The menu is drawn outside pane buffers. Force the panes to repaint so the
@@ -2558,8 +2528,9 @@ impl MouseHandler {
                 Ok(MouseEffect::state_changed().suppress_scroll_mode_sync())
             },
             MouseAction::CancelSearch => {
-                tab.cancel_search(client_id, None)?;
-                Ok(MouseEffect::state_changed().suppress_scroll_mode_sync())
+                let mut effect = MouseEffect::state_changed().suppress_scroll_mode_sync();
+                effect.pane_search_input_mode = tab.cancel_search(client_id)?;
+                Ok(effect)
             },
             MouseAction::SendToTerminal { pane_id, event } => {
                 Self::execute_send_to_terminal(tab, pane_id, event, client_id)

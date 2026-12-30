@@ -167,6 +167,7 @@ pub enum ServerInstruction {
     },
     DisconnectAllClientsExcept(ClientId, ExitReason),
     ChangeMode(ClientId, InputMode, Option<NotificationEnd>),
+    SyncPaneInputMode(ClientId, InputMode, Option<NotificationEnd>),
     ChangeModeForAllClients(InputMode),
     Reconfigure {
         client_id: ClientId,
@@ -293,7 +294,9 @@ impl From<&ServerInstruction> for ServerContext {
             ServerInstruction::DisconnectAllClientsExcept(..) => {
                 ServerContext::DisconnectAllClientsExcept
             },
-            ServerInstruction::ChangeMode(..) => ServerContext::ChangeMode,
+            ServerInstruction::ChangeMode(..) | ServerInstruction::SyncPaneInputMode(..) => {
+                ServerContext::ChangeMode
+            },
             ServerInstruction::ChangeModeForAllClients(..) => {
                 ServerContext::ChangeModeForAllClients
             },
@@ -5137,6 +5140,13 @@ pub fn start_server_impl(
                         completion,
                     ))
                     .unwrap();
+            },
+            ServerInstruction::SyncPaneInputMode(client_id, input_mode, _completion) => {
+                // Screen already applied this mode for the focused pane. Do not echo it back:
+                // by the time an echo arrived, focus could have moved to another pane.
+                if let Some(session_data) = session_data.write().unwrap().as_mut() {
+                    session_data.current_input_modes.insert(client_id, input_mode);
+                }
             },
             ServerInstruction::ChangeModeForAllClients(input_mode) => {
                 session_data
