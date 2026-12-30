@@ -1638,13 +1638,59 @@ fn acme_find_searches_the_menu_source_and_navigates_while_editing() {
         .contains("output resumed"));
     tab.handle_mouse_event(&MouseEvent::new_middle_press_event(click), client_id)
         .unwrap();
-    assert!(!matches!(
-        tab.get_client_input_mode(client_id),
-        Some(InputMode::EnterSearch | InputMode::Search)
-    ));
+    assert_eq!(tab.get_client_input_mode(client_id), Some(InputMode::Normal));
     let screen = render(&mut tab);
     assert!(!screen.contains("find:"));
     assert!(screen.contains("output resumed"));
+}
+
+#[test]
+fn cancel_search_restores_the_original_mode_and_its_viewport_behavior() {
+    let client_id = 1;
+    let size = Size { cols: 80, rows: 12 };
+    for origin in [InputMode::Normal, InputMode::Scroll, InputMode::Locked] {
+        let mut tab = create_new_tab(size, ModeInfo::default());
+        let pane_id = PaneId::Terminal(1);
+        let output = format!("needle\r\n{}", "filler\r\n".repeat(30));
+        tab.handle_pty_bytes(1, output.into_bytes()).unwrap();
+        if origin == InputMode::Scroll {
+            tab.scroll_active_terminal_up(client_id);
+        }
+        let mode_info = |mode| ModeInfo {
+            mode,
+            ..Default::default()
+        };
+        tab.change_mode_info(mode_info(origin), client_id);
+        tab.change_mode_info(mode_info(InputMode::Tmux), client_id);
+        tab.start_find(client_id);
+        tab.change_mode_info(mode_info(InputMode::EnterSearch), client_id);
+        tab.update_search_term(b"needle".to_vec(), client_id)
+            .unwrap();
+        tab.search_up(client_id);
+        let match_offset = tab.get_pane_with_id(pane_id).unwrap().scroll_position().0;
+        assert!(match_offset > 1);
+        // Moving from query entry to match navigation must not overwrite the original mode.
+        tab.change_mode_info(mode_info(InputMode::Search), client_id);
+        tab.handle_pty_bytes(1, b"live output\r\n".to_vec())
+            .unwrap();
+        let (to_server, server_events) = channels::unbounded();
+        tab.senders.to_server = Some(SenderWithContext::new(to_server));
+
+        tab.cancel_search(client_id, None).unwrap();
+        assert_eq!(tab.get_client_input_mode(client_id), Some(origin));
+        assert!(matches!(
+            server_events.try_recv().unwrap().0,
+            crate::ServerInstruction::ChangeMode(1, mode, None) if mode == origin
+        ));
+        let pane = tab.get_pane_with_id(pane_id).unwrap();
+        if origin == InputMode::Scroll {
+            assert_eq!(pane.scroll_position().0, match_offset);
+            assert!(pane.dump_screen(false, None).contains("needle"));
+        } else {
+            assert!(pane.viewport_is_at_bottom());
+            assert!(pane.dump_screen(false, None).contains("live output"));
+        }
+    }
 }
 
 #[test]

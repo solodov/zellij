@@ -27,6 +27,7 @@ pub(crate) enum PopupKeyAction {
     },
     ScrollPopup(PopupScroll),
     ClosePopup,
+    CancelPaneSearch,
 }
 
 const POPUP_HALF_PAGE_LINES: usize = 5;
@@ -185,6 +186,13 @@ pub(crate) fn key_dispatch(
     {
         return vec![key_to_popup(key, raw_bytes, is_kitty_keyboard_protocol)];
     }
+    // Escape leaves pane search dynamically. A static mode binding cannot know its origin.
+    if !in_key_passthrough
+        && key.is_key_without_modifier(BareKey::Esc)
+        && matches!(current_mode, InputMode::EnterSearch | InputMode::Search)
+    {
+        return vec![PopupKeyAction::CancelPaneSearch];
+    }
     let actions = actions_for_key(
         keybinds,
         current_mode,
@@ -335,6 +343,25 @@ mod tests {
                 vec![to_popup(enter.clone())],
                 "{:?}",
                 mode
+            );
+        }
+    }
+
+    #[test]
+    fn bare_escape_cancels_pane_search_unless_a_popup_has_focus() {
+        let esc = KeyWithModifier::new(BareKey::Esc);
+        let mut keybinds = keybinds();
+        for mode in [InputMode::EnterSearch, InputMode::Search] {
+            keybinds
+                .get_input_mode_mut(&mode)
+                .insert(esc.clone(), vec![switch_to(InputMode::Scroll)]);
+            assert_eq!(
+                dispatch_with(&keybinds, mode, esc.clone(), false),
+                vec![PopupKeyAction::CancelPaneSearch],
+            );
+            assert_eq!(
+                dispatch_with(&keybinds, mode, esc.clone(), true),
+                vec![to_popup(esc.clone())],
             );
         }
     }

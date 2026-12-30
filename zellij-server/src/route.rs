@@ -3219,6 +3219,21 @@ pub(crate) fn route_thread_main(
                                             );
                                             continue;
                                         },
+                                        PopupKeyAction::CancelPaneSearch => {
+                                            let (completion_tx, completion_rx) = oneshot::channel();
+                                            let _ = senders.send_to_screen(
+                                                ScreenInstruction::CancelPaneSearch(
+                                                    client_id,
+                                                    Some(NotificationEnd::new(completion_tx)),
+                                                ),
+                                            );
+                                            let _ = wait_for_action_completion(
+                                                completion_rx,
+                                                "CancelPaneSearch",
+                                                false,
+                                            );
+                                            continue;
+                                        },
                                         PopupKeyAction::ScrollPopup(scroll) => {
                                             let _ = senders.send_to_screen(
                                                 ScreenInstruction::ScrollPopup(client_id, scroll),

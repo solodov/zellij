@@ -919,6 +919,7 @@ pub enum ScreenInstruction {
     UpdateSearch(Vec<u8>, ClientId, Option<NotificationEnd>),
     SearchDown(ClientId, Option<NotificationEnd>),
     SearchUp(ClientId, Option<NotificationEnd>),
+    CancelPaneSearch(ClientId, Option<NotificationEnd>),
     SearchToggleCaseSensitivity(ClientId, Option<NotificationEnd>),
     SearchToggleWholeWord(ClientId, Option<NotificationEnd>),
     SearchToggleWrap(ClientId, Option<NotificationEnd>),
@@ -1689,6 +1690,7 @@ impl From<&ScreenInstruction> for ScreenContext {
             ScreenInstruction::UpdateSearch(..) => ScreenContext::UpdateSearch,
             ScreenInstruction::SearchDown(..) => ScreenContext::SearchDown,
             ScreenInstruction::SearchUp(..) => ScreenContext::SearchUp,
+            ScreenInstruction::CancelPaneSearch(..) => ScreenContext::CancelPaneSearch,
             ScreenInstruction::SearchToggleCaseSensitivity(..) => {
                 ScreenContext::SearchToggleCaseSensitivity
             },
@@ -14736,6 +14738,14 @@ pub(crate) fn screen_thread_main(
                     screen,
                     client_id,
                     |tab: &mut Tab, client_id: ClientId| tab.search_up(client_id)
+                );
+                screen.render(None)?;
+            },
+            ScreenInstruction::CancelPaneSearch(client_id, completion) => {
+                active_tab_and_connected_client_id!(
+                    screen,
+                    client_id,
+                    |tab: &mut Tab, client_id: ClientId| tab.cancel_search(client_id, completion), ?
                 );
                 screen.render(None)?;
             },

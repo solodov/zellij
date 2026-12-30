@@ -71,7 +71,7 @@ use crate::{
     plugins::PluginInstruction,
     pty::{ClientTabIndexOrPaneId, PtyInstruction, VteBytes},
     thread_bus::ThreadSenders,
-    ClientId,
+    ClientId, ServerInstruction,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -506,6 +506,7 @@ pub(crate) struct Tab {
     should_clear_display_before_rendering: bool,
     mode_info: Rc<RefCell<HashMap<ClientId, ModeInfo>>>,
     default_mode_info: ModeInfo,
+    search_return_modes: HashMap<ClientId, InputMode>,
     pub style: Style,
     connected_clients: Rc<RefCell<HashSet<ClientId>>>,
     pane_frame_style: PaneFrameStyle,
@@ -1456,6 +1457,7 @@ impl Tab {
             style,
             mode_info,
             default_mode_info,
+            search_return_modes: HashMap::new(),
             pane_frame_style,
             hidden_bars: HiddenBars::default(),
             auto_layout,
@@ -3122,7 +3124,21 @@ impl Tab {
         Ok(())
     }
 
+    /// Track the mode underneath search, including when the user enters it via the Tmux prefix.
     pub fn change_mode_info(&mut self, mode_info: ModeInfo, client_id: ClientId) {
+        let uses_return_mode = |mode| {
+            matches!(mode, InputMode::Tmux | InputMode::EnterSearch | InputMode::Search)
+        };
+        if uses_return_mode(mode_info.mode) {
+            let previous = self
+                .get_client_input_mode(client_id)
+                .unwrap_or(self.default_mode_info.mode);
+            if !uses_return_mode(previous) {
+                self.search_return_modes.insert(client_id, previous);
+            }
+        } else {
+            self.search_return_modes.remove(&client_id);
+        }
         self.mode_info.borrow_mut().insert(client_id, mode_info);
     }
 
@@ -3152,6 +3168,7 @@ impl Tab {
         }
         let was_dimmed = self.dimmed_clients.contains(&client_id);
         self.mode_info.borrow_mut().remove(&client_id);
+        self.search_return_modes.remove(&client_id);
         self.connected_clients.borrow_mut().remove(&client_id);
         self.mouse_help_text_visible.remove(&client_id);
         self.acme_hover_help.remove(&client_id);
@@ -3210,6 +3227,7 @@ impl Tab {
             .borrow_mut()
             .remove(&client_id)
             .unwrap_or_else(|| self.default_mode_info.clone());
+        self.search_return_modes.remove(&client_id);
         self.connected_clients.borrow_mut().remove(&client_id);
         self.acme_context_menus.remove(&client_id);
         self.acme_hover_help.remove(&client_id);
@@ -9203,6 +9221,43 @@ impl Tab {
         if let Some(active_pane) = self.get_active_pane_or_floating_pane_mut(client_id) {
             active_pane.toggle_search_whole_words();
         }
+    }
+
+    /// Leave Find or Look. Scroll keeps the match's viewport; other modes resume live output.
+    pub fn cancel_search(
+        &mut self,
+        client_id: ClientId,
+        completion: Option<NotificationEnd>,
+    ) -> Result<()> {
+        let mut mode_info = self
+            .mode_info
+            .borrow()
+            .get(&client_id)
+            .cloned()
+            .unwrap_or_else(|| self.default_mode_info.clone());
+        if !matches!(mode_info.mode, InputMode::EnterSearch | InputMode::Search) {
+            return Ok(());
+        }
+        let return_mode = self
+            .search_return_modes
+            .get(&client_id)
+            .copied()
+            .unwrap_or_else(|| mode_info.base_mode.unwrap_or(self.default_mode_info.mode));
+        self.clear_search(client_id);
+        if return_mode != InputMode::Scroll {
+            self.scroll_active_terminal_to_bottom(client_id)?;
+        }
+        mode_info.mode = return_mode;
+        self.change_mode_info(mode_info, client_id);
+        self.mark_active_pane_for_rerender(client_id);
+        self.update_input_modes()?;
+        self.senders
+            .send_to_server(ServerInstruction::ChangeMode(
+                client_id,
+                return_mode,
+                completion,
+            ))
+            .context("failed to restore the input mode after pane search")
     }
 
     /// Clear the search without moving the viewport. At the live end, resume buffered output.

@@ -1935,49 +1935,6 @@ impl MouseHandler {
             .context("failed to switch to search mode from the Acme pane menu")
     }
 
-    fn switch_client_to_base_mode(tab: &mut Tab, client_id: ClientId) -> Result<()> {
-        let default_mode = Self::default_client_input_mode(tab);
-        let configured_base_mode = tab
-            .mode_info
-            .borrow()
-            .get(&client_id)
-            .and_then(|mode_info| mode_info.base_mode)
-            .unwrap_or(default_mode);
-        let (active_pane_is_scrolled, active_pane_is_at_bottom) = tab
-            .get_active_pane_or_floating_pane_mut(client_id)
-            .map(|pane| {
-                let is_scrolled = pane.is_scrolled();
-                let is_at_bottom = pane.viewport_is_at_bottom();
-                if is_at_bottom {
-                    pane.clear_scroll();
-                }
-                (is_scrolled, is_at_bottom)
-            })
-            .unwrap_or((false, true));
-        let base_mode = if active_pane_is_at_bottom {
-            default_mode
-        } else if active_pane_is_scrolled {
-            InputMode::Scroll
-        } else {
-            configured_base_mode
-        };
-        let mut mode_info = tab
-            .mode_info
-            .borrow()
-            .get(&client_id)
-            .cloned()
-            .unwrap_or_else(|| tab.default_mode_info.clone());
-        mode_info.mode = base_mode;
-        mode_info.base_mode = Some(default_mode);
-        tab.change_mode_info(mode_info, client_id);
-        tab.clear_search(client_id);
-        tab.mark_active_pane_for_rerender(client_id);
-        tab.update_input_modes()?;
-        tab.senders
-            .send_to_server(ServerInstruction::ChangeMode(client_id, base_mode, None))
-            .context("failed to cancel search mode from mouse")
-    }
-
     fn default_client_input_mode(tab: &Tab) -> InputMode {
         tab.default_mode_info
             .base_mode
@@ -2596,7 +2553,7 @@ impl MouseHandler {
                 Ok(MouseEffect::state_changed().suppress_scroll_mode_sync())
             },
             MouseAction::CancelSearch => {
-                Self::switch_client_to_base_mode(tab, client_id)?;
+                tab.cancel_search(client_id, None)?;
                 Ok(MouseEffect::state_changed().suppress_scroll_mode_sync())
             },
             MouseAction::SendToTerminal { pane_id, event } => {

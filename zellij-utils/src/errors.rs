@@ -471,6 +471,7 @@ pub enum ScreenContext {
     UpdateSearch,
     SearchDown,
     SearchUp,
+    CancelPaneSearch,
     SearchToggleCaseSensitivity,
     SearchToggleWholeWord,
     SearchToggleWrap,
