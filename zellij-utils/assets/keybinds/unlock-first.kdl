@@ -94,7 +94,7 @@ keybinds {
         bind "s" { SwitchToMode "Normal"; }
         bind "e" { EditScrollback; SwitchToMode "Locked"; }
         bind "f" { SwitchToMode "EnterSearch"; SearchInput 0; }
-        bind "Ctrl c" { ScrollToBottom; SwitchToMode "Locked"; }
+        bind "Ctrl c" "Esc" { ScrollToBottom; SwitchToMode "Locked"; }
         bind "j" "Down" { ScrollDown; }
         bind "k" "Up" { ScrollUp; }
         bind "Ctrl f" "PageDown" "Right" "l" { PageScrollDown; }
@@ -214,7 +214,7 @@ keybinds {
         bind "{unlock}" { SwitchToMode "Locked"; }
         bind "{primary} q" { Quit; }
     }
-    shared_except "renamepane" "renametab" "renamesession" "entersearch" "locked" {
+    shared_except "renamepane" "renametab" "renamesession" "entersearch" "locked" "scroll" {
         bind "esc" { SwitchToMode "locked"; }
     }
     shared_among "normal" "locked" {

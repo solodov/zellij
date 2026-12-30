@@ -144,6 +144,37 @@ fn scroll_to_bottom() {
 }
 
 #[test]
+fn one_escape_from_scroll_returns_to_live_output_without_reaching_the_shell() {
+    let mut zellij = start_zellij();
+    let terminal = zellij.expect_pty_spawn();
+    for line in 1..=40 {
+        terminal.output(format!("line{line:02}\r\n").as_bytes());
+    }
+    zellij.wait_until("pane filled past its viewport", |grid| {
+        grid.contains(LAST_LINE)
+    });
+
+    zellij.send_stdin(&keys::ctrl('s'));
+    zellij.send_stdin(&keys::ctrl('b'));
+    zellij.wait_until("scrolled up by a page", |grid| {
+        grid.contains("line01") && !grid.contains(LAST_LINE)
+    });
+    let stdin_before_escape = terminal.stdin_bytes();
+
+    zellij.send_stdin(&keys::ESC);
+    zellij.wait_until("one Escape returned to the live viewport", |grid| {
+        grid.contains(LAST_LINE)
+    });
+    zellij.send_stdin(&keys::key('x'));
+    let stdin = terminal.wait_for_stdin("normal typing is back in the shell", |bytes| {
+        bytes.ends_with(b"x")
+    });
+    assert_eq!(&stdin[stdin_before_escape.len()..], b"x");
+
+    zellij.quit();
+}
+
+#[test]
 fn scroll_position_is_kept_when_leaving_scroll_mode() {
     let mut zellij = start_zellij();
     fill_pane_past_viewport(&zellij);

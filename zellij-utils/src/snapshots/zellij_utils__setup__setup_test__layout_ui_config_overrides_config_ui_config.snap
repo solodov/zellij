@@ -2839,6 +2839,7 @@ Config {
                 bare_key: Esc,
                 key_modifiers: {},
             }: [
+                ScrollToBottom,
                 SwitchToMode {
                     input_mode: Normal,
                 },
