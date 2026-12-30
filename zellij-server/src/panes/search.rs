@@ -11,7 +11,7 @@ use zellij_utils::input::actions::SearchDirection;
 use zellij_utils::position::Position;
 
 mod multiline;
-use multiline::MultilineFind;
+use multiline::{MultilineFind, MultilineRegex};
 
 const MULTILINE_FIND_PREFIX: &str = r"\m";
 
@@ -168,6 +168,7 @@ pub struct SearchResult {
     find_origin: Option<u64>,
     find_case_insensitive_override: Option<bool>,
     regex: Option<Regex>,
+    multiline_regex: Option<MultilineRegex>,
     multiline: Option<MultilineFind>,
     match_count: Option<usize>,
 }
@@ -175,7 +176,7 @@ pub struct SearchResult {
 impl SearchResult {
     /// Empty queries have no status. Literal Look only records a total if it found nothing.
     pub(super) fn status(&self) -> Option<SearchStatus> {
-        if self.is_find() && !self.find_pattern().is_empty() && self.regex.is_none() {
+        if self.is_find() && !self.find_pattern().is_empty() && !self.has_find_regex() {
             Some(SearchStatus::InvalidRegex)
         } else {
             self.match_count.map(SearchStatus::MatchCount)
@@ -201,22 +202,30 @@ impl SearchResult {
             .unwrap_or_else(|| !self.find_pattern().chars().any(char::is_uppercase))
     }
 
-    /// Strip the opt-in prefix before compiling. Multiline Find lets dot cross real line
-    /// breaks and keeps anchors line-relative. Inline flags can override either default.
+    fn has_find_regex(&self) -> bool {
+        self.regex.is_some() || self.multiline_regex.is_some()
+    }
+
+    /// Compile the appropriate matcher after stripping the Find-only prefix.
     fn compile_find(&mut self) {
         let pattern = self.find_pattern();
-        let multiline = self.is_multiline_find();
-        self.regex = (!pattern.is_empty())
-            .then(|| {
+        let case_insensitive = self.find_case_insensitive();
+        let (regex, multiline_regex) = if pattern.is_empty() {
+            (None, None)
+        } else if self.is_multiline_find() {
+            (None, MultilineRegex::new(pattern, case_insensitive))
+        } else {
+            (
                 RegexBuilder::new(pattern)
-                    .multi_line(multiline)
-                    .dot_matches_new_line(multiline)
-                    .case_insensitive(self.find_case_insensitive())
+                    .case_insensitive(case_insensitive)
                     .build()
-                    .ok()
-            })
-            .flatten();
-        if self.regex.is_none() {
+                    .ok(),
+                None,
+            )
+        };
+        self.regex = regex;
+        self.multiline_regex = multiline_regex;
+        if !self.has_find_regex() {
             self.multiline = None;
             self.match_count = None;
         }
@@ -540,7 +549,7 @@ impl Grid {
     }
 
     fn select_first_find_match(&mut self) {
-        if self.search_results.regex.is_none() {
+        if !self.search_results.has_find_regex() {
             return;
         }
         if self.search_results.is_multiline_find() {

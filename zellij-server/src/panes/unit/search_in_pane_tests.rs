@@ -670,6 +670,50 @@ fn multiline_find_is_opt_in_and_distinguishes_hard_breaks_from_soft_wraps() {
 }
 
 #[test]
+fn multiline_dot_uses_the_first_possible_end_line_but_stays_greedy_within_it() {
+    let mut pane = create_pane_with_content(
+        "start\r\n\r\nend and end\r\nend\r\nstart end\r\nstart\r\nend",
+        40,
+    );
+    pane.start_find();
+    pane.update_search_term(r"\mstart.*end");
+    assert_eq!(
+        found_ranges(&pane),
+        vec![((0, 0), (2, 11)), ((4, 0), (4, 9)), ((5, 0), (6, 3))]
+    );
+
+    pane.update_search_term("\0");
+    pane.update_search_term(r"\mstart.*?end");
+    assert_eq!(
+        found_ranges(&pane),
+        vec![((0, 0), (2, 3)), ((4, 0), (4, 9)), ((5, 0), (6, 3))]
+    );
+
+    pane.update_search_term("\0");
+    pane.update_search_term(r"\m(?s)start.*end");
+    assert_eq!(found_ranges(&pane), vec![((0, 0), (6, 3))]);
+}
+
+#[test]
+fn multiline_dot_does_not_use_gap_edges_as_anchors_or_match_separators_on_their_own() {
+    let mut pane = create_pane_with_content("start\r\nend", 40);
+    pane.start_find();
+    // The preferred match on "nd" bounds the cross-line search but must not turn "e"
+    // into an end-of-line match.
+    pane.update_search_term(r"\mstart.*e$|nd");
+    assert_eq!(found_ranges(&pane), vec![((1, 1), (1, 3))]);
+
+    for query in [r"\m.*", r"\m.+"] {
+        pane.update_search_term("\0");
+        pane.update_search_term(query);
+        assert_eq!(
+            found_ranges(&pane),
+            vec![((0, 0), (0, 5)), ((1, 0), (1, 3))]
+        );
+    }
+}
+
+#[test]
 fn multiline_find_navigates_from_the_scrolled_origin_in_both_directions() {
     let mut content = String::new();
     for n in 0..40 {

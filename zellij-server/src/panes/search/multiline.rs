@@ -1,5 +1,125 @@
 use super::{Grid, Position, SearchDirection, Selection};
+use regex_automata::{meta::Regex, util::syntax, Input, Match};
 use std::ops::Range;
+
+#[derive(Debug, Clone)]
+pub(super) struct MultilineRegex {
+    preferred: Regex,
+    across_lines: Regex,
+}
+
+impl MultilineRegex {
+    /// Keep anchors line-relative in both passes. Inline flags override the defaults, so
+    /// explicit dot-all is already allowed in the preferred pass.
+    pub(super) fn new(pattern: &str, case_insensitive: bool) -> Option<Self> {
+        let compile = |dot_matches_new_line| {
+            Regex::builder()
+                .syntax(
+                    syntax::Config::new()
+                        .multi_line(true)
+                        .case_insensitive(case_insensitive)
+                        .dot_matches_new_line(dot_matches_new_line),
+                )
+                .build(pattern)
+                .ok()
+        };
+        Some(Self {
+            preferred: compile(false)?,
+            across_lines: compile(true)?,
+        })
+    }
+
+    /// Index non-overlapping matches in text order. Keep matches that work without implicit
+    /// dot-all first, so an older cross-line match can't swallow a newer line-local one.
+    fn matches(&self, text: &str, accepts: impl Fn(&Range<usize>) -> bool) -> Vec<Range<usize>> {
+        let breaks: Vec<_> = text.match_indices('\n').map(|(offset, _)| offset).collect();
+        let mut matches = Vec::new();
+        let mut start = 0;
+        for m in self.preferred.find_iter(text).map(|m| m.range()) {
+            if accepts(&m) {
+                self.fill_gap(text, &breaks, start..m.start, &accepts, &mut matches);
+                start = m.end;
+                matches.push(m);
+            }
+        }
+        self.fill_gap(text, &breaks, start..text.len(), &accepts, &mut matches);
+        matches
+    }
+
+    /// Find cross-line matches that fit between preferred matches. Bounds restrict what can
+    /// be consumed, not what anchors and word boundaries can see around the match.
+    fn fill_gap(
+        &self,
+        text: &str,
+        breaks: &[usize],
+        mut gap: Range<usize>,
+        accepts: &impl Fn(&Range<usize>) -> bool,
+        matches: &mut Vec<Range<usize>>,
+    ) {
+        let first = breaks.partition_point(|&end| end < gap.start);
+        let last = breaks.partition_point(|&end| end < gap.end);
+        let mut breaks = &breaks[first..last];
+        while !breaks.is_empty() {
+            let Some(m) = self.find_through_nearest_line(text, &gap, breaks) else {
+                break;
+            };
+            let range = m.range();
+            // Don't create extra separator-only matches between the lines matched by `.+`.
+            // Patterns that explicitly match a newline can already do so in the first pass.
+            if accepts(&range) && text[range.clone()].bytes().any(|byte| byte != b'\n') {
+                matches.push(range);
+            }
+            // An empty match doesn't need a line break and isn't displayed. Advance a
+            // whole character to avoid searching the same position again.
+            gap.start = if m.is_empty() {
+                let Some(next) = text[m.end()..gap.end].chars().next() else {
+                    break;
+                };
+                m.end() + next.len_utf8()
+            } else {
+                m.end()
+            };
+            breaks = &breaks[breaks.partition_point(|&end| end < gap.start)..];
+        }
+    }
+
+    /// Use normal regex greediness within the first logical line on which a match can end.
+    fn find_through_nearest_line(
+        &self,
+        text: &str,
+        gap: &Range<usize>,
+        breaks: &[usize],
+    ) -> Option<Match> {
+        let find = |bound| {
+            let end = breaks.get(bound).copied().unwrap_or(gap.end);
+            self.across_lines
+                .find(Input::new(text).span(gap.start..end))
+        };
+        // Grow the search window geometrically. Scanning the entire gap for every match
+        // would make repeated cross-line matches expensive during incremental editing.
+        let (mut lower, mut upper) = (0, 0);
+        let mut best = loop {
+            if let Some(m) = find(upper) {
+                break m;
+            }
+            if upper == breaks.len() {
+                return None;
+            }
+            lower = upper + 1;
+            upper = (upper * 2 + 1).min(breaks.len());
+        };
+        while lower < upper {
+            let middle = lower + (upper - lower) / 2;
+            if let Some(m) = find(middle) {
+                best = m;
+                upper = middle;
+            } else {
+                lower = middle + 1;
+            }
+        }
+        Some(best)
+    }
+}
 
 /// Nonempty matches in the retained text, using byte offsets relative to the live end.
 /// Moving or rewrapping rows leaves those offsets intact. Eviction changes the set of
@@ -25,9 +145,7 @@ impl Grid {
     }
 
     pub(in crate::panes) fn ensure_multiline_find(&mut self) {
-        if self.search_results.is_multiline_find()
-            && self.search_results.regex.is_some()
-            && self.search_results.multiline.is_none()
+        if self.search_results.multiline_regex.is_some() && self.search_results.multiline.is_none()
         {
             self.rebuild_multiline_find();
         }
@@ -35,7 +153,7 @@ impl Grid {
 
     /// Scan the retained output once. Insert newline bytes before logical lines, not soft wraps.
     pub(super) fn rebuild_multiline_find(&mut self) {
-        let Some(regex) = self.search_results.regex.as_ref() else {
+        let Some(regex) = self.search_results.multiline_regex.as_ref() else {
             return;
         };
         let active = self
@@ -62,9 +180,11 @@ impl Grid {
         }
         let len = text.len() as isize;
         let matches = regex
-            .find_iter(&text)
-            .filter(|m| self.search_results.accepts_match(&text, m.start(), m.end()))
-            .map(|m| (m.start() as isize - len)..(m.end() as isize - len))
+            .matches(&text, |m| {
+                self.search_results.accepts_match(&text, m.start, m.end)
+            })
+            .into_iter()
+            .map(|m| (m.start as isize - len)..(m.end as isize - len))
             .collect::<Vec<_>>();
         let mut index = MultilineFind {
             matches,

@@ -29,6 +29,7 @@ notify-debouncer-full = { workspace = true }
 png = { workspace = true }
 prost = { workspace = true }
 regex = { workspace = true, features = ["unicode-case"] }
+regex-automata = { version = "0.4", default-features = false, features = ["hybrid", "meta", "perf-literal", "std", "unicode-case", "unicode-perl", "unicode-word-boundary"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sixel-image = { version = "0.2.1", default-features = false }
