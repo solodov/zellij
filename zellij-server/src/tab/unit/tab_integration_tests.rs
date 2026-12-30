@@ -1565,6 +1565,63 @@ fn finished_synchronized_output_needs_no_timeout() {
 }
 
 #[test]
+fn acme_command_label_is_only_on_the_focused_title_and_does_not_move_scrollback() {
+    let size = Size { cols: 100, rows: 20 };
+    let client_id = 1;
+    let mut tab = create_new_tab(size, ModeInfo::default());
+    tab.set_pane_frames(PaneFrameStyle::Titles);
+    let focused = PaneId::Terminal(2);
+    tab.vertical_split(focused, None, client_id, None, None)
+        .unwrap();
+    tab.get_pane_with_id_mut(PaneId::Terminal(1))
+        .unwrap()
+        .update_name("shell");
+    tab.get_pane_with_id_mut(focused)
+        .unwrap()
+        .update_name("backend");
+    assert_eq!(tab.get_active_pane_id(client_id), Some(focused));
+    tab.handle_pty_bytes(2, "log line\r\n".repeat(45).into_bytes())
+        .unwrap();
+    tab.scroll_active_terminal_up_page(client_id);
+    let offset = tab.get_pane_with_id(focused).unwrap().scroll_position().0;
+    assert!(offset > 0);
+
+    for (mode, label) in [
+        (InputMode::Scroll, None),
+        (InputMode::Tmux, Some("command")),
+        (InputMode::Resize, Some("resize")),
+        (InputMode::Scroll, None),
+    ] {
+        tab.change_mode_info(
+            ModeInfo { mode, ..Default::default() },
+            client_id,
+        );
+        tab.set_force_render();
+        let mut output = Output::default();
+        tab.render(&mut output, None).unwrap();
+        let snapshot = take_snapshot(
+            output.serialize().unwrap()[&client_id].ansi(),
+            size.rows,
+            size.cols,
+            Palette::default(),
+        );
+        let title = snapshot.lines().find(|line| line.contains("■ backend")).unwrap();
+        assert!(title.contains("□ shell"));
+        match label {
+            Some(label) => {
+                assert!(title.contains(&format!("■ backend  {label}")));
+                assert_eq!(title.matches(label).count(), 1, "{title}");
+            },
+            None => assert!(!title.contains("command") && !title.contains("resize")),
+        }
+        assert_eq!(
+            tab.get_pane_with_id(focused).unwrap().scroll_position().0,
+            offset
+        );
+    }
+}
+
+#[test]
 fn acme_find_searches_the_menu_source_and_navigates_while_editing() {
     let size = Size {
         cols: 120,

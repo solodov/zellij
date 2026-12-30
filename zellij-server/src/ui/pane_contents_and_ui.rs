@@ -4,7 +4,7 @@ use crate::panes::PaneId;
 use crate::tab::Pane;
 use crate::ui::boundaries::Boundaries;
 use crate::ui::pane_boundaries_frame::{
-    FrameParams, PaneTitleMode, PaneTitleStatus, StackListEntry,
+    acme_command_mode_label, FrameParams, PaneTitleMode, PaneTitleStatus, StackListEntry,
 };
 use crate::ClientId;
 use std::collections::{HashMap, HashSet};
@@ -477,6 +477,15 @@ impl<'a> PaneContentsAndUi<'a> {
                 if pane_focused_for_client_id && matches!(self.pane.pid(), PaneId::Terminal(_)) =>
             {
                 PaneTitleMode::Search
+            },
+            mode if pane_focused_for_client_id
+                && self.acme_title
+                && !self.should_draw_pane_frames
+                && !self.blank_title =>
+            {
+                acme_command_mode_label(mode)
+                    .map(PaneTitleMode::Command)
+                    .unwrap_or_default()
             },
             _ => PaneTitleMode::Normal,
         };

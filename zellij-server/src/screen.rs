@@ -105,7 +105,8 @@ use crate::panes::terminal_character::{AnsiCode, RcCharacterStyles, TerminalChar
 use crate::panes::terminal_pane::{BRACKETED_PASTE_BEGIN, BRACKETED_PASTE_END};
 use crate::session_layout_metadata::{PaneLayoutMetadata, SessionLayoutMetadata};
 use crate::ui::pane_boundaries_frame::{
-    append_title_text, apply_attention_colors, TITLE_EDIT_CARET,
+    acme_command_mode_label, append_title_text, apply_attention_colors, ACME_COMMAND_BACKGROUND,
+    ACME_COMMAND_FOREGROUND, ACME_INACTIVE_COMMAND_FOREGROUND, TITLE_EDIT_CARET,
 };
 
 use crate::{
@@ -140,9 +141,6 @@ use crate::mobile_web::MobileWebPrefs;
 const ACME_TAB_BAR_BACKGROUND: AnsiCode = AnsiCode::RgbCode((0xe4, 0xf6, 0xd3));
 const ACME_ACTIVE_TAB_BAR_FOREGROUND: AnsiCode = AnsiCode::RgbCode((0x1f, 0x5b, 0x2a));
 const ACME_INACTIVE_TAB_BAR_FOREGROUND: AnsiCode = AnsiCode::RgbCode((0x4f, 0x7c, 0x55));
-const ACME_MODE_TAB_BAR_BACKGROUND: AnsiCode = AnsiCode::RgbCode((0xfb, 0xeb, 0xea));
-const ACME_ACTIVE_MODE_TAB_BAR_FOREGROUND: AnsiCode = AnsiCode::RgbCode((0xaf, 0x62, 0x60));
-const ACME_INACTIVE_MODE_TAB_BAR_FOREGROUND: AnsiCode = AnsiCode::RgbCode((0xde, 0x97, 0x95));
 const ACME_ACTIVE_TAB_BUTTON: char = '■';
 const ACME_INACTIVE_TAB_BUTTON: char = '□';
 const ACME_TAB_BAR_Z_INDEX: usize = usize::MAX;
@@ -243,23 +241,12 @@ fn acme_tab_drag_exceeded_threshold(start: Position, current: Position) -> bool 
 }
 
 fn acme_tab_bar_style(active: bool, input_mode: Option<InputMode>) -> RcCharacterStyles {
-    let use_mode_colors = match input_mode {
-        Some(
-            InputMode::Normal
-            | InputMode::Scroll
-            | InputMode::EnterSearch
-            | InputMode::Search
-            | InputMode::RenameTab
-            | InputMode::RenamePane,
-        )
-        | None => false,
-        Some(_) => true,
-    };
-    let (background, active_foreground, inactive_foreground) = if use_mode_colors {
+    let is_command_mode = input_mode.and_then(acme_command_mode_label).is_some();
+    let (background, active_foreground, inactive_foreground) = if is_command_mode {
         (
-            ACME_MODE_TAB_BAR_BACKGROUND,
-            ACME_ACTIVE_MODE_TAB_BAR_FOREGROUND,
-            ACME_INACTIVE_MODE_TAB_BAR_FOREGROUND,
+            ACME_COMMAND_BACKGROUND,
+            ACME_COMMAND_FOREGROUND,
+            ACME_INACTIVE_COMMAND_FOREGROUND,
         )
     } else {
         (

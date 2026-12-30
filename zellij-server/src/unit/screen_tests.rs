@@ -1,11 +1,13 @@
 use super::{
     acme_tab_bar_style, screen_thread_main, AcmeTabBarHitTarget, AcmeTabBarSegment, CopyOptions,
-    NewTabPlacement, MAX_REMEMBERED_PANES_NEVER_CREATED, Screen, ScreenInstruction, ACME_ACTIVE_MODE_TAB_BAR_FOREGROUND,
-    ACME_ACTIVE_TAB_BAR_FOREGROUND, ACME_INACTIVE_MODE_TAB_BAR_FOREGROUND,
-    ACME_INACTIVE_TAB_BAR_FOREGROUND, ACME_MODE_TAB_BAR_BACKGROUND, ACME_TAB_BAR_BACKGROUND,
+    NewTabPlacement, MAX_REMEMBERED_PANES_NEVER_CREATED, Screen, ScreenInstruction,
+    ACME_ACTIVE_TAB_BAR_FOREGROUND, ACME_INACTIVE_TAB_BAR_FOREGROUND, ACME_TAB_BAR_BACKGROUND,
 };
 use crate::panes::kitty_graphics::{KittyHostCapability, KittyImageStore};
 use crate::panes::PaneId;
+use crate::ui::pane_boundaries_frame::{
+    ACME_COMMAND_BACKGROUND, ACME_COMMAND_FOREGROUND, ACME_INACTIVE_COMMAND_FOREGROUND,
+};
 use crate::{
     channels::SenderWithContext, os_input_output::ServerOsApi, route::route_action,
     thread_bus::Bus, ClientId, ServerInstruction, SessionMetaData, ThreadSenders,
@@ -1561,20 +1563,23 @@ fn acme_tab_bar_inactive_style_uses_muted_foreground() {
 }
 
 #[test]
-fn acme_tab_bar_uses_mode_colors_for_tmux_mode() {
-    let active_style = acme_tab_bar_style(true, Some(InputMode::Tmux));
-    let inactive_style = acme_tab_bar_style(false, Some(InputMode::Tmux));
+fn acme_tab_bar_uses_steel_blue_in_command_modes() {
+    for mode in [
+        InputMode::Tmux,
+        InputMode::Pane,
+        InputMode::Tab,
+        InputMode::Resize,
+        InputMode::Move,
+        InputMode::Session,
+    ] {
+        let active_style = acme_tab_bar_style(true, Some(mode));
+        let inactive_style = acme_tab_bar_style(false, Some(mode));
 
-    assert_eq!(active_style.background, Some(ACME_MODE_TAB_BAR_BACKGROUND));
-    assert_eq!(
-        active_style.foreground,
-        Some(ACME_ACTIVE_MODE_TAB_BAR_FOREGROUND)
-    );
-    assert_eq!(inactive_style.background, Some(ACME_MODE_TAB_BAR_BACKGROUND));
-    assert_eq!(
-        inactive_style.foreground,
-        Some(ACME_INACTIVE_MODE_TAB_BAR_FOREGROUND)
-    );
+        assert_eq!(active_style.background, Some(ACME_COMMAND_BACKGROUND));
+        assert_eq!(active_style.foreground, Some(ACME_COMMAND_FOREGROUND));
+        assert_eq!(inactive_style.background, Some(ACME_COMMAND_BACKGROUND));
+        assert_eq!(inactive_style.foreground, Some(ACME_INACTIVE_COMMAND_FOREGROUND));
+    }
 }
 
 #[test]
@@ -1597,8 +1602,14 @@ fn acme_tab_bar_keeps_normal_colors_in_scroll_and_search_modes() {
 }
 
 #[test]
-fn acme_tab_bar_rename_modes_keep_normal_colors() {
-    for input_mode in [InputMode::RenameTab, InputMode::RenamePane] {
+fn acme_tab_bar_uses_normal_colors_for_renames_locked_mode_and_prompts() {
+    for input_mode in [
+        InputMode::RenameTab,
+        InputMode::RenamePane,
+        InputMode::RenameSession,
+        InputMode::Locked,
+        InputMode::Prompt,
+    ] {
         let active_style = acme_tab_bar_style(true, Some(input_mode));
         let inactive_style = acme_tab_bar_style(false, Some(input_mode));
 
