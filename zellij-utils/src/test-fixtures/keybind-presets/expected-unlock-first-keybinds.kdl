@@ -123,6 +123,8 @@ keybinds clear-defaults=true {
     entersearch {
         bind "Ctrl c" "Esc" { SwitchToMode "Scroll"; }
         bind "Enter" { Search "up"; }
+        bind "PageUp" { PageScrollUp; }
+        bind "PageDown" { PageScrollDown; }
     }
     renametab {
         bind "Ctrl c" "Enter" { SwitchToMode "Locked"; }

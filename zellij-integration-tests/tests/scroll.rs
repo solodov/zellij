@@ -10,13 +10,17 @@ const LAST_LINE: &str = "line40";
 
 fn fill_pane_past_viewport(zellij: &TestSession) -> FakePtyHandle {
     let terminal = claim_first_terminal_and_wait_for_prompt(zellij);
-    for line in 1..=40 {
-        terminal.output(format!("line{:02}\r\n", line).as_bytes());
-    }
-    zellij.wait_until("pane filled past its viewport", |grid_snapshot| {
-        grid_snapshot.contains(LAST_LINE)
-    });
+    write_scrollback(zellij, &terminal);
     terminal
+}
+
+fn write_scrollback(zellij: &TestSession, terminal: &FakePtyHandle) {
+    for line in 1..=40 {
+        terminal.output(format!("line{line:02}\r\n").as_bytes());
+    }
+    zellij.wait_until("pane filled past its viewport", |grid| {
+        grid.contains(LAST_LINE)
+    });
 }
 
 #[test]
@@ -144,15 +148,42 @@ fn scroll_to_bottom() {
 }
 
 #[test]
+fn page_keys_browse_scrollback_with_or_without_an_editable_find_prompt() {
+    let mut zellij = start_zellij();
+    let terminal = zellij.expect_pty_spawn();
+    write_scrollback(&zellij, &terminal);
+    let stdin_before_keys = terminal.stdin_bytes();
+
+    for finding in [false, true] {
+        zellij.send_stdin(&keys::ctrl('s'));
+        if finding {
+            zellij.send_stdin(b"sline40");
+            zellij.wait_until("Find opens with a query", |grid| {
+                grid.contains("find: line40▏  1 match")
+            });
+        }
+        zellij.send_stdin(&keys::PAGE_UP);
+        zellij.wait_until("Page Up shows older output", |grid| {
+            grid.contains("line01")
+                && !grid.contains("line39")
+                && (!finding || grid.contains("find: line40▏  1 match"))
+        });
+        zellij.send_stdin(&keys::PAGE_DOWN);
+        zellij.wait_until("Page Down shows newer output", |grid| {
+            grid.contains("line39")
+                && !grid.contains("line01")
+                && (!finding || grid.contains("find: line40▏  1 match"))
+        });
+    }
+    assert_eq!(terminal.stdin_bytes(), stdin_before_keys);
+    zellij.quit();
+}
+
+#[test]
 fn one_escape_from_scroll_returns_to_live_output_without_reaching_the_shell() {
     let mut zellij = start_zellij();
     let terminal = zellij.expect_pty_spawn();
-    for line in 1..=40 {
-        terminal.output(format!("line{line:02}\r\n").as_bytes());
-    }
-    zellij.wait_until("pane filled past its viewport", |grid| {
-        grid.contains(LAST_LINE)
-    });
+    write_scrollback(&zellij, &terminal);
 
     zellij.send_stdin(&keys::ctrl('s'));
     zellij.send_stdin(&keys::ctrl('b'));

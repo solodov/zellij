@@ -2855,6 +2855,18 @@ Config {
         },
         EnterSearch: {
             KeyWithModifier {
+                bare_key: PageDown,
+                key_modifiers: {},
+            }: [
+                PageScrollDown,
+            ],
+            KeyWithModifier {
+                bare_key: PageUp,
+                key_modifiers: {},
+            }: [
+                PageScrollUp,
+            ],
+            KeyWithModifier {
                 bare_key: Left,
                 key_modifiers: {
                     Alt,
