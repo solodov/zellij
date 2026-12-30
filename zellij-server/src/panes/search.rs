@@ -153,6 +153,9 @@ pub struct SearchResult {
     pub selections: Vec<Selection>,
     // Which of the selections we found is currently 'active' (highlighted differently)
     pub active: Option<Selection>,
+    // Remember the active match while manual scrolling takes it outside the viewport.
+    // Multiline Find tracks its active match separately in the byte index.
+    offscreen_active: Option<Selection>,
     // What we are looking for
     pub needle: String,
     // Literal search's case toggle. Find defaults to smart case instead.
@@ -382,6 +385,8 @@ impl SearchResult {
     }
 
     pub(crate) fn unset_active_selection_if_nonexistent(&mut self) {
+        // The caller rebuilt the selections for new geometry or a changed search option.
+        self.offscreen_active = None;
         if let Some(active_idx) = self.active {
             if !self.selections.contains(&active_idx) {
                 self.active = None;
@@ -396,10 +401,7 @@ impl SearchResult {
         grid_height: usize,
     ) -> bool {
         let mut found_something = false;
-        self.selections
-            .iter_mut()
-            .chain(self.active.iter_mut())
-            .for_each(|x| x.move_down(amount));
+        self.selections.iter_mut().for_each(|x| x.move_down(amount));
 
         // Throw out all search-results outside of the new viewport
         self.adjust_selections_to_moved_viewport(grid_height);
@@ -423,6 +425,7 @@ impl SearchResult {
                 }
             }
         }
+        self.update_active_after_scroll(grid_height, |selection| selection.move_down(amount));
         found_something
     }
 
@@ -434,10 +437,7 @@ impl SearchResult {
         grid_height: usize,
     ) -> bool {
         let mut found_something = false;
-        self.selections
-            .iter_mut()
-            .chain(self.active.iter_mut())
-            .for_each(|x| x.move_up(amount));
+        self.selections.iter_mut().for_each(|x| x.move_up(amount));
         // Throw out all search-results outside of the new viewport
         self.adjust_selections_to_moved_viewport(grid_height);
 
@@ -455,15 +455,33 @@ impl SearchResult {
                 }
             }
         }
+        self.update_active_after_scroll(grid_height, |selection| selection.move_up(amount));
         found_something
     }
 
     fn adjust_selections_to_moved_viewport(&mut self, grid_height: usize) {
-        // Throw out all search-results outside of the new viewport
         self.selections
-            .retain(|s| (s.start.line() as usize) < grid_height && s.end.line() >= 0);
-        // If we have thrown out the active element, set it to None
-        self.unset_active_selection_if_nonexistent();
+            .retain(|s| Self::intersects_viewport(s, grid_height));
+    }
+
+    fn intersects_viewport(selection: &Selection, height: usize) -> bool {
+        selection.end.line() >= 0 && selection.start.line() < height as isize
+    }
+
+    /// Translate the active match and recheck it against the newly visible results before drawing it.
+    fn update_active_after_scroll(&mut self, height: usize, shift: impl FnOnce(&mut Selection)) {
+        let offscreen_active = self.offscreen_active.take();
+        let Some(mut selection) = self.active.take().or(offscreen_active) else {
+            return;
+        };
+        shift(&mut selection);
+        if self.selections.contains(&selection) {
+            self.active = Some(selection);
+        } else if selection.start.line() < 0 || selection.start.line() >= height as isize {
+            // Look detects a wrapped match when its start comes into view, which can be
+            // later than the first visible part of that match.
+            self.offscreen_active = Some(selection);
+        }
     }
 }
 
@@ -748,23 +766,16 @@ impl Grid {
         let Some(last) = self.viewport.len().checked_sub(1) else {
             return false;
         };
-        for selection in self
-            .search_results
-            .selections
-            .iter_mut()
-            .chain(self.search_results.active.iter_mut())
-        {
+        let shift = |selection: &mut Selection| {
             if toward_older {
                 selection.move_down(1);
             } else {
                 selection.move_up(1);
             }
-        }
-        let visible = |selection: &Selection| {
-            selection.end.line() >= 0 && selection.start.line() <= last as isize
         };
-        self.search_results.selections.retain(visible);
-        self.search_results.unset_active_selection_if_nonexistent();
+        self.search_results.selections.iter_mut().for_each(shift);
+        self.search_results
+            .adjust_selections_to_moved_viewport(last + 1);
         let incoming = self.find_line_matches(if toward_older { 0 } else { last });
         let mut found = false;
         for selection in incoming {
@@ -778,6 +789,8 @@ impl Grid {
                 .selections
                 .sort_by_key(|sel| (sel.start.line(), sel.start.column()));
         }
+        self.search_results
+            .update_active_after_scroll(last + 1, shift);
         found
     }
 
@@ -839,6 +852,7 @@ impl Grid {
         {
             return;
         }
+        self.reveal_offscreen_search_match();
         let first_sel = self.search_results.selections.first();
         let last_sel = self.search_results.selections.last();
 
@@ -865,9 +879,27 @@ impl Grid {
                 self.search_viewport_wrap(dir);
             }
         }
-        // Wrapping through the live end can unfreeze PTY output. Keep Find's counted buffer
-        // stable while cycling matches; leaving the search resumes live output as usual.
-        self.is_scrolled |= self.search_results.is_find();
+        // Navigation may have pushed the previous match offscreen while looking for a new one.
+        self.search_results.offscreen_active = None;
+        // Reaching the live end during navigation must not unfreeze output while there is
+        // an active match. Find also keeps its counted buffer stable without a visible match.
+        self.is_scrolled |= self.search_results.is_find() || self.search_results.active.is_some();
+    }
+
+    /// Match navigation continues from the selected match, not the page being browsed.
+    fn reveal_offscreen_search_match(&mut self) {
+        while let Some(selection) = self.search_results.offscreen_active {
+            if selection.start.line() < 0 {
+                self.scroll_up_one_line();
+            } else {
+                self.scroll_down_one_line();
+            }
+            if self.search_results.offscreen_active == Some(selection) {
+                // The viewport hit an edge before the match returned (e.g. it was evicted).
+                self.search_results.offscreen_active = None;
+                break;
+            }
+        }
     }
 
     fn search_viewport_again(

@@ -270,9 +270,12 @@ pub fn searching_inside_and_scroll() {
     assert_eq!(terminal_pane.grid.search_results.active, None);
 
     terminal_pane.scroll_down(5, fake_client_id);
-    assert_eq!(terminal_pane.grid.search_results.active, None);
+    assert_eq!(
+        terminal_pane.grid.search_results.active.as_ref(),
+        terminal_pane.grid.search_results.selections.last()
+    );
     assert_snapshot!(
-        "grid_copy_quam_highlighted",
+        "grid_copy_quam_highlighted_cursor_bottom",
         format!("{:?}", terminal_pane.grid)
     );
 }
@@ -470,6 +473,76 @@ fn found_ranges(terminal_pane: &TerminalPane) -> Vec<((isize, usize), (isize, us
             )
         })
         .collect()
+}
+
+#[test]
+fn find_keeps_the_active_highlight_when_paging_away_and_back() {
+    let content = format!("hit older\r\n{}hit newer\r\n", "filler\r\n".repeat(11));
+    for query in [r"^hit \w+", r"\m^hit \w+\n"] {
+        let mut pane = create_pane_with_content(&content, 40);
+        pane.start_find();
+        pane.update_search_term(query);
+        let active = pane.grid.search_results.active.expect("newer match");
+
+        pane.scroll_up(9, 1);
+        assert!(pane.grid.search_results.active.is_none());
+        assert!(
+            !found_ranges(&pane).is_empty(),
+            "the older match still highlights"
+        );
+        pane.scroll_down(9, 1);
+
+        assert_eq!(pane.grid.search_results.active, Some(active), "{query}");
+        pane.search_up();
+        assert!(
+            pane.grid.dump_screen(false).contains("hit older"),
+            "{query}"
+        );
+        assert!(pane.grid.search_results.active.is_some());
+    }
+}
+
+#[test]
+fn prev_and_next_match_continue_from_the_active_match_even_after_paging_away() {
+    let filler = "filler\r\n".repeat(14);
+    let content = format!("hit oldest\r\n{filler}hit middle\r\n{filler}hit newest\r\n");
+    for query in [Some(r"^hit \w+"), Some(r"\m^hit \w+\n"), None] {
+        let mut pane = create_pane_with_content(&content, 40);
+        let active_row = |pane: &TerminalPane| {
+            let active = pane
+                .grid
+                .search_results
+                .active
+                .expect("visible active match");
+            let viewport_start = pane.grid.find_viewport_end() - pane.grid.viewport.len() as u64;
+            viewport_start.saturating_add_signed(active.start.line() as i64)
+        };
+        if let Some(query) = query {
+            pane.start_find();
+            pane.update_search_term(query);
+        } else {
+            // Look selects the match at the click position in the live viewport.
+            pane.set_search_term_from_position("hit", &Position::new(8, 0), 1);
+        }
+        assert_eq!(active_row(&pane), 30, "{query:?}");
+        pane.search_up();
+        assert_eq!(active_row(&pane), 15, "{query:?}");
+
+        pane.scroll_down(30, 1);
+        assert!(pane.grid.search_results.active.is_none());
+        pane.search_up();
+        assert_eq!(active_row(&pane), 0, "{query:?}");
+
+        pane.scroll_down(30, 1);
+        assert!(pane.grid.search_results.active.is_none());
+        pane.search_down();
+        assert_eq!(active_row(&pane), 15, "{query:?}");
+
+        pane.scroll_up(30, 1);
+        assert!(pane.grid.search_results.active.is_none());
+        pane.search_down();
+        assert_eq!(active_row(&pane), 30, "{query:?}");
+    }
 }
 
 #[test]

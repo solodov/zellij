@@ -884,7 +884,13 @@ impl Pane for TerminalPane {
         self.set_should_render(true);
     }
     fn scroll_down(&mut self, count: usize, _client_id: ClientId) {
+        // Keep the searched buffer stable when browsing back to the live end. Canceling
+        // the search resumes output there, just as it does after match navigation.
+        let keep_search_buffer = self.search_mode.is_some()
+            && !self.search_term.is_empty()
+            && self.grid.is_scrolled;
         self.grid.move_viewport_down(count);
+        self.grid.is_scrolled |= keep_search_buffer;
         self.set_should_render(true);
     }
     fn scroll_left(&mut self, _count: usize, _client_id: ClientId) {}

@@ -1633,6 +1633,10 @@ fn acme_find_searches_the_menu_source_and_navigates_while_editing() {
     assert!(render(&mut tab).contains("find: needle new▏"));
     tab.handle_pty_bytes(1, b"output resumed\r\n".to_vec())
         .unwrap();
+    tab.scroll_active_terminal_up_page(client_id);
+    assert!(scroll_position(&tab) > 0);
+    tab.scroll_active_terminal_down_page(client_id).unwrap();
+    assert_eq!(scroll_position(&tab), 0);
     assert!(!tab
         .get_pane_with_id(source)
         .unwrap()
