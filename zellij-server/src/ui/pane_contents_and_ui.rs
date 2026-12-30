@@ -4,9 +4,9 @@ use crate::panes::PaneId;
 use crate::tab::Pane;
 use crate::ui::boundaries::Boundaries;
 use crate::ui::pane_boundaries_frame::{
-    acme_command_mode_label, FrameParams, PaneTitleMode, PaneTitleStatus, StackListEntry,
+    FrameParams, PaneTitleMode, PaneTitleStatus, StackListEntry,
 };
-use crate::ClientId;
+use crate::{is_acme_command_mode, ClientId};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use zellij_utils::data::{client_slot_to_colors, BorderStyle, InputMode, PaletteColor, Style};
@@ -481,11 +481,10 @@ impl<'a> PaneContentsAndUi<'a> {
             mode if pane_focused_for_client_id
                 && self.acme_title
                 && !self.should_draw_pane_frames
-                && !self.blank_title =>
+                && !self.blank_title
+                && is_acme_command_mode(mode) =>
             {
-                acme_command_mode_label(mode)
-                    .map(PaneTitleMode::Command)
-                    .unwrap_or_default()
+                PaneTitleMode::Command
             },
             _ => PaneTitleMode::Normal,
         };

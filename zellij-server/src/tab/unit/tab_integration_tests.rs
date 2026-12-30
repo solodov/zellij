@@ -1565,7 +1565,7 @@ fn finished_synchronized_output_needs_no_timeout() {
 }
 
 #[test]
-fn acme_command_label_is_only_on_the_focused_title_and_does_not_move_scrollback() {
+fn acme_command_color_does_not_change_title_text_or_move_scrollback() {
     let size = Size { cols: 100, rows: 20 };
     let client_id = 1;
     let mut tab = create_new_tab(size, ModeInfo::default());
@@ -1586,11 +1586,11 @@ fn acme_command_label_is_only_on_the_focused_title_and_does_not_move_scrollback(
     let offset = tab.get_pane_with_id(focused).unwrap().scroll_position().0;
     assert!(offset > 0);
 
-    for (mode, label) in [
-        (InputMode::Scroll, None),
-        (InputMode::Tmux, Some("command")),
-        (InputMode::Resize, Some("resize")),
-        (InputMode::Scroll, None),
+    for (mode, blue) in [
+        (InputMode::Scroll, false),
+        (InputMode::Tmux, true),
+        (InputMode::Resize, true),
+        (InputMode::Scroll, false),
     ] {
         tab.change_mode_info(
             ModeInfo { mode, ..Default::default() },
@@ -1599,21 +1599,13 @@ fn acme_command_label_is_only_on_the_focused_title_and_does_not_move_scrollback(
         tab.set_force_render();
         let mut output = Output::default();
         tab.render(&mut output, None).unwrap();
-        let snapshot = take_snapshot(
-            output.serialize().unwrap()[&client_id].ansi(),
-            size.rows,
-            size.cols,
-            Palette::default(),
-        );
+        let frames = output.serialize().unwrap();
+        let ansi = frames[&client_id].ansi();
+        let snapshot = take_snapshot(ansi, size.rows, size.cols, Palette::default());
         let title = snapshot.lines().find(|line| line.contains("■ backend")).unwrap();
         assert!(title.contains("□ shell"));
-        match label {
-            Some(label) => {
-                assert!(title.contains(&format!("■ backend  {label}")));
-                assert_eq!(title.matches(label).count(), 1, "{title}");
-            },
-            None => assert!(!title.contains("command") && !title.contains("resize")),
-        }
+        assert!(!title.contains("command") && !title.contains("resize"));
+        assert_eq!(ansi.contains("\x1b[48;2;225;234;255m"), blue);
         assert_eq!(
             tab.get_pane_with_id(focused).unwrap().scroll_position().0,
             offset

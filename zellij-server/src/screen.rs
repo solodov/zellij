@@ -105,7 +105,7 @@ use crate::panes::terminal_character::{AnsiCode, RcCharacterStyles, TerminalChar
 use crate::panes::terminal_pane::{BRACKETED_PASTE_BEGIN, BRACKETED_PASTE_END};
 use crate::session_layout_metadata::{PaneLayoutMetadata, SessionLayoutMetadata};
 use crate::ui::pane_boundaries_frame::{
-    acme_command_mode_label, append_title_text, apply_attention_colors, ACME_COMMAND_BACKGROUND,
+    append_title_text, apply_attention_colors, ACME_COMMAND_BACKGROUND,
     ACME_COMMAND_FOREGROUND, ACME_INACTIVE_COMMAND_FOREGROUND, TITLE_EDIT_CARET,
 };
 
@@ -125,7 +125,7 @@ use crate::{
     tab::{GuestChoiceIndicator, Pane, PaneLocation, PaneNotCreatedReason, SuppressedPanes, Tab},
     thread_bus::Bus,
     ui::loading_indication::LoadingIndication,
-    ClientId, ServerInstruction,
+    is_acme_command_mode, ClientId, ServerInstruction,
 };
 use zellij_utils::{
     data::{Event, InputMode, ModeInfo, Palette, PaletteColor, PluginCapabilities, Style},
@@ -241,7 +241,7 @@ fn acme_tab_drag_exceeded_threshold(start: Position, current: Position) -> bool 
 }
 
 fn acme_tab_bar_style(active: bool, input_mode: Option<InputMode>) -> RcCharacterStyles {
-    let is_command_mode = input_mode.and_then(acme_command_mode_label).is_some();
+    let is_command_mode = input_mode.is_some_and(is_acme_command_mode);
     let (background, active_foreground, inactive_foreground) = if is_command_mode {
         (
             ACME_COMMAND_BACKGROUND,
@@ -9242,7 +9242,11 @@ impl Screen {
         base_mode: Option<InputMode>,
         client_id: ClientId,
     ) -> Result<()> {
-        let (previous_mode, _) = self.current_mode_for_client(client_id);
+        let (previous_mode, previous_base_mode) = self.current_mode_for_client(client_id);
+        let resume_search = !self.mode_suspends_pane_search(
+            requested_mode,
+            base_mode.or(previous_base_mode),
+        );
         let mut mode = requested_mode;
         if let Ok(tab) = self.get_active_tab_mut(client_id) {
             match requested_mode {
@@ -9252,7 +9256,7 @@ impl Screen {
                 InputMode::EnterSearch | InputMode::Search => {
                     tab.set_active_pane_search_mode(client_id, requested_mode);
                 },
-                InputMode::Normal | InputMode::Locked | InputMode::Scroll => {
+                InputMode::Normal | InputMode::Locked | InputMode::Scroll if resume_search => {
                     // A focus shortcut can end with a switch to the base mode. If the new pane
                     // has a search, leaving the shortcut prefix must resume it, not hide it.
                     if let Some(search) = tab.active_pane_search_mode(client_id) {
@@ -9302,6 +9306,12 @@ impl Screen {
         }
         mode_info.remote_client = self.client_location(client_id);
 
+        if self.acme_tab_bar_enabled() && is_acme_command_mode(new_mode) {
+            if let Ok(tab) = self.get_active_tab_mut(client_id) {
+                tab.dismiss_acme_context_menu(client_id);
+            }
+        }
+
         if mode_info.mode != InputMode::RenameTab {
             self.rename_tab_targets.remove(&client_id);
         }
@@ -9338,16 +9348,30 @@ impl Screen {
         Ok(())
     }
 
+    /// A temporary lock takes precedence over pane search, just like a command prefix.
+    /// In an unlock-first preset Locked is the base mode, so reaching it still resumes search.
+    fn mode_suspends_pane_search(&self, mode: InputMode, base_mode: Option<InputMode>) -> bool {
+        let base_mode = base_mode
+            .or(self.default_mode_info.base_mode)
+            .unwrap_or(self.default_mode_info.mode);
+        crate::mode_suspends_pane_search(mode, base_mode)
+    }
+
     /// On a focus change, route keys to the destination pane's search without clearing the source.
     fn sync_pane_search_on_focus(&mut self) -> Result<()> {
         let clients: Vec<_> = self.active_tab_ids.keys().copied().collect();
         for client_id in clients {
+            let (current_mode, base_mode) = self.current_mode_for_client(client_id);
+            // A keyboard command may focus a pane with a saved search. Do not let its query
+            // take over the keyboard while a command prefix or temporary lock is active.
+            if self.mode_suspends_pane_search(current_mode, base_mode) {
+                continue;
+            }
             let active = self.get_active_pane_id(&client_id);
             let previous = match active {
                 Some(pane_id) => self.pane_search_focus.insert(client_id, pane_id),
                 None => self.pane_search_focus.remove(&client_id),
             };
-            let (current_mode, base_mode) = self.current_mode_for_client(client_id);
             let is_search_mode = matches!(current_mode, InputMode::EnterSearch | InputMode::Search);
             if active == previous && !is_search_mode {
                 continue;
@@ -9644,7 +9668,11 @@ impl Screen {
         // two: the status line would show Scroll while keys still resolved in Normal.
         self.bus
             .senders
-            .send_to_server(ServerInstruction::ChangeMode(client_id, new_mode, None))
+            .send_to_server(ServerInstruction::SyncScrollMode {
+                client_id,
+                expected_mode: current_mode,
+                new_mode,
+            })
             .with_context(|| format!("failed to sync scroll mode on focus for client {client_id}"))
     }
     fn active_pane_is_scrolled(&self, client_id: ClientId) -> bool {
@@ -11224,6 +11252,18 @@ impl Screen {
             if !ends_a_held_gesture {
                 return;
             }
+        }
+        // Keep the command target and its scroll position stable while the pointer moves.
+        // Let releases finish gestures that were already held when command mode started.
+        if self.acme_tab_bar_enabled()
+            && is_acme_command_mode(self.current_mode_for_client(client_id).0)
+            && (event.event_type != MouseEventType::Release
+                || event.wheel_up
+                || event.wheel_down
+                || event.wheel_left
+                || event.wheel_right)
+        {
+            return;
         }
         let is_bare_motion = event.event_type == MouseEventType::Motion
             && !event.left

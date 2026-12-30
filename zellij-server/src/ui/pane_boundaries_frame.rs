@@ -12,9 +12,7 @@ use crate::ui::hint_text::{
     HintSegment, HintTier,
 };
 use crate::ClientId;
-use zellij_utils::data::{
-    client_slot_to_colors, BorderStyle, InputMode, LineStyle, PaletteColor, Style,
-};
+use zellij_utils::data::{client_slot_to_colors, BorderStyle, LineStyle, PaletteColor, Style};
 use zellij_utils::errors::prelude::*;
 use zellij_utils::pane_size::{Offset, PaneGeom, Viewport};
 use zellij_utils::position::Position;
@@ -103,20 +101,7 @@ pub enum PaneTitleMode {
     Normal,
     Scroll,
     Search,
-    Command(&'static str),
-}
-
-/// Identify the modes where keys are interpreted as Zellij commands, not text or scrolling.
-pub(crate) fn acme_command_mode_label(mode: InputMode) -> Option<&'static str> {
-    match mode {
-        InputMode::Tmux => Some("command"),
-        InputMode::Pane => Some("pane"),
-        InputMode::Tab => Some("tab"),
-        InputMode::Resize => Some("resize"),
-        InputMode::Move => Some("move"),
-        InputMode::Session => Some("session"),
-        _ => None,
-    }
+    Command,
 }
 
 impl PaneTitleMode {
@@ -128,7 +113,7 @@ impl PaneTitleMode {
             Self::Scroll if is_main_client => (MODE_TITLE_BACKGROUND, ACTIVE_MODE_TITLE_FOREGROUND),
             Self::Scroll => (MODE_TITLE_BACKGROUND, INACTIVE_MODE_TITLE_FOREGROUND),
             Self::Search => (SEARCH_MATCH_BACKGROUND, SEARCH_MATCH_FOREGROUND),
-            Self::Command(_) => (ACME_COMMAND_BACKGROUND, ACME_COMMAND_FOREGROUND),
+            Self::Command => (ACME_COMMAND_BACKGROUND, ACME_COMMAND_FOREGROUND),
         }
     }
 }
@@ -197,14 +182,11 @@ pub(crate) fn render_acme_title_line_for_pane(
     );
     append_character(&mut line, &mut used_width, ' ', &title_style, title_width);
     let available = title_width - used_width;
-    used_width += match (find_query, title_mode) {
-        (Some((query, status)), _) => {
+    used_width += match find_query {
+        Some((query, status)) => {
             append_find_prompt(&mut line, query, status, &title_style, available)
         },
-        (None, PaneTitleMode::Command(label)) => {
-            append_command_title(&mut line, title, label, &title_style, available)
-        },
-        _ => append_title_text(&mut line, title, &title_style, available),
+        None => append_title_text(&mut line, title, &title_style, available),
     };
     append_character(&mut line, &mut used_width, ' ', &title_style, title_width);
 
@@ -234,29 +216,6 @@ pub(crate) fn render_acme_title_line_for_pane(
         }
     }
     line
-}
-
-/// Append the command label after the title when both fit. In very narrow panes the
-/// color alone signals command mode, so the label never takes the last title cell.
-fn append_command_title(
-    line: &mut Vec<TerminalCharacter>,
-    title: &str,
-    label: &str,
-    style: &RcCharacterStyles,
-    available: usize,
-) -> usize {
-    const SEPARATOR: &str = "  ";
-    let suffix_width = SEPARATOR.len() + label.len();
-    if available <= suffix_width || title.is_empty() {
-        return append_title_text(line, title, style, available);
-    }
-    let title_width = available - suffix_width;
-    let title = graphemes::truncate_end(title, title_width, "…");
-    let mut used = append_title_text(line, &title, style, title_width);
-    used += append_title_text(line, SEPARATOR, style, available - used);
-    let mut label_style = style.clone();
-    label_style.update(|styles| styles.bold = Some(AnsiCode::Reset));
-    used + append_title_text(line, label, &label_style, available - used)
 }
 
 /// Append styled whole graphemes that fit in the available columns, returning the width used.
@@ -2409,7 +2368,7 @@ mod tests {
                 PaneTitleMode::Normal,
                 PaneTitleMode::Scroll,
                 PaneTitleMode::Search,
-                PaneTitleMode::Command("command"),
+                PaneTitleMode::Command,
             ] {
                 for cols in [1, 4, 16, 40] {
                     let mut frame = pane_frame_with(false, false, cols);
@@ -2474,14 +2433,13 @@ mod tests {
         frame.scroll_position = (24, 180);
         let scroll = frame.render_one_line_title().unwrap();
 
-        frame.title_mode = PaneTitleMode::Command("command");
+        frame.title_mode = PaneTitleMode::Command;
         let command = frame.render_one_line_title().unwrap();
         assert_eq!(
             characters_to_string(&command),
-            " ■ backend  command     ↩ ⠋ "
+            characters_to_string(&normal)
         );
         assert_eq!(command[3].styles.bold, Some(AnsiCode::On));
-        assert_eq!(command[12].styles.bold, Some(AnsiCode::Reset));
         for (title, background) in [
             (&normal, ACME_TITLE_BACKGROUND),
             (&scroll, MODE_TITLE_BACKGROUND),
@@ -2495,25 +2453,9 @@ mod tests {
             assert_eq!(title[26].character, '⠋');
         }
         assert_eq!(
-            command[12].styles.foreground,
+            command[3].styles.foreground,
             Some(AnsiCode::RgbCode((0x30, 0x4c, 0x83)))
         );
-    }
-
-    #[test]
-    fn narrow_acme_command_title_drops_the_label_before_the_controls() {
-        let mut frame = pane_frame_with(false, false, 14);
-        frame.title = "backend".to_owned();
-        frame.should_draw_pane_frames = false;
-        frame.acme_title = true;
-        frame.title_mode = PaneTitleMode::Command("command");
-        frame.title_status.display_wrap_enabled = Some(true);
-
-        let title = frame.render_one_line_title().unwrap();
-        assert_eq!(characters_to_string(&title), " ■ backend↩   ");
-        assert!(title
-            .iter()
-            .all(|cell| cell.styles.background == Some(ACME_COMMAND_BACKGROUND)));
     }
 
     #[test]

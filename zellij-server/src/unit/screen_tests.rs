@@ -3085,6 +3085,74 @@ fn mouse_clicks_and_drags_do_not_change_pane_groups() {
 }
 
 #[test]
+fn acme_command_mode_holds_mouse_input_and_defers_resuming_search() {
+    let mut screen = create_named_acme_tab_bar_screen(Size { cols: 120, rows: 24 }, &["tab"]);
+    let client_id = 1;
+    let source = PaneId::Terminal(1);
+    let target = PaneId::Terminal(2);
+    let (source_position, target_position) = {
+        let tab = screen.get_active_tab_mut(client_id).unwrap();
+        tab.horizontal_split(target, None, client_id, None, None).unwrap();
+        tab.update_focus_follows_mouse(true);
+        for terminal in [1, 2] {
+            tab.handle_pty_bytes(terminal, "needle\r\n".repeat(40).into_bytes())
+                .unwrap();
+        }
+        let content = |pane_id| {
+            let pane = tab.get_pane_with_id(pane_id).unwrap();
+            Position::new((pane.get_content_y() + 1) as i32, (pane.get_content_x() + 2) as u16)
+        };
+        (content(source), content(target))
+    };
+    let mode = |screen: &Screen| screen.current_mode_for_client(client_id).0;
+    let offset = |screen: &Screen| {
+        let tab = screen.get_active_tab(client_id).unwrap();
+        tab.get_pane_with_id(source).unwrap().scroll_position().0
+    };
+    let set_mode = |screen: &mut Screen, mode| {
+        screen.change_mode(mode, Some(InputMode::Normal), client_id).unwrap();
+        screen.render(None).unwrap();
+    };
+    set_mode(&mut screen, InputMode::EnterSearch);
+    {
+        let tab = screen.get_active_tab_mut(client_id).unwrap();
+        tab.update_search_term(b"needle".to_vec(), client_id).unwrap();
+        tab.move_focus_up(client_id).unwrap();
+    }
+    screen.render(None).unwrap();
+    assert_eq!(mode(&screen), InputMode::Normal);
+    assert_eq!(screen.get_active_pane_id(&client_id), Some(source));
+
+    set_mode(&mut screen, InputMode::Tmux);
+    for event in [
+        MouseEvent::new_scroll_up_event(source_position),
+        MouseEvent::new_buttonless_motion(target_position),
+        MouseEvent::new_left_press_event(target_position),
+        MouseEvent::new_left_release_event(target_position),
+    ] {
+        screen.handle_mouse_event(event, client_id);
+        assert_eq!(mode(&screen), InputMode::Tmux);
+        assert_eq!(screen.get_active_pane_id(&client_id), Some(source));
+        assert_eq!(offset(&screen), 0);
+    }
+
+    // Explicit keyboard focus changes still work without the destination search taking over.
+    screen.get_active_tab_mut(client_id).unwrap().move_focus_down(client_id).unwrap();
+    screen.render(None).unwrap();
+    assert_eq!(screen.get_active_pane_id(&client_id), Some(target));
+    assert_eq!(mode(&screen), InputMode::Tmux);
+
+    set_mode(&mut screen, InputMode::Normal);
+    assert_eq!(mode(&screen), InputMode::EnterSearch);
+    assert!(screen.focused_pane_owns_search(client_id));
+
+    screen.handle_mouse_event(MouseEvent::new_buttonless_motion(source_position), client_id);
+    assert_eq!(screen.get_active_pane_id(&client_id), Some(source));
+    screen.handle_mouse_event(MouseEvent::new_scroll_up_event(source_position), client_id);
+    assert!(offset(&screen) > 0);
+}
+
+#[test]
 fn switching_panes_resumes_each_search_without_resetting_its_match() {
     for use_mouse in [true, false] {
         let mut screen = create_named_acme_tab_bar_screen(Size { cols: 120, rows: 24 }, &["tab"]);
@@ -14225,7 +14293,7 @@ pub fn focusing_a_scrolled_pane_enters_scroll_mode_with_locked_default() {
 
 // Focusing a scrolled pane should put the client in Scroll mode, and focusing an
 // unscrolled pane should return it to the default mode. The switch must be routed through
-// the server (ServerInstruction::ChangeMode) like SwitchToMode is, so the client's
+// the server (ServerInstruction::SyncScrollMode) so the client's
 // authoritative input mode used for keybind resolution (current_input_modes) is updated,
 // not just the mode_info used for rendering. Asserting on the emitted instruction catches
 // a desync where the status line flips but keys still resolve in the old mode. See #638.
@@ -14256,7 +14324,8 @@ fn assert_focus_change_syncs_scroll_mode(default_mode: InputMode) {
             .iter()
             .rev()
             .find_map(|instruction| match instruction {
-                ServerInstruction::ChangeMode(cid, mode, _) if *cid == client_id => Some(*mode),
+                ServerInstruction::SyncScrollMode { client_id: cid, new_mode, .. }
+                    if *cid == client_id => Some(*new_mode),
                 _ => None,
             })
     };
@@ -14316,8 +14385,8 @@ fn assert_focus_change_syncs_scroll_mode(default_mode: InputMode) {
         "focusing the scrolled pane should switch the client to Scroll mode",
     );
 
-    // The mock has no server loop to round-trip ServerInstruction::ChangeMode back into the
-    // screen, so apply the mode the server would have set to advance mode_info to Scroll.
+    // The mock has no server loop to reply to SyncScrollMode, so apply the mode the
+    // server would have set to advance mode_info to Scroll.
     let _ = mock_screen.to_screen.send(ScreenInstruction::ChangeMode(
         InputMode::Scroll,
         None,
@@ -14370,7 +14439,8 @@ pub fn focusing_a_scrolled_pane_with_the_mouse_enters_scroll_mode() {
             .iter()
             .rev()
             .find_map(|instruction| match instruction {
-                ServerInstruction::ChangeMode(cid, mode, _) if *cid == client_id => Some(*mode),
+                ServerInstruction::SyncScrollMode { client_id: cid, new_mode, .. }
+                    if *cid == client_id => Some(*new_mode),
                 _ => None,
             })
     };
@@ -14438,7 +14508,8 @@ fn last_change_mode_for_client(
         .iter()
         .rev()
         .find_map(|instruction| match instruction {
-            ServerInstruction::ChangeMode(cid, mode, _) if *cid == client_id => Some(*mode),
+            ServerInstruction::SyncScrollMode { client_id: cid, new_mode, .. }
+                if *cid == client_id => Some(*new_mode),
             _ => None,
         })
 }

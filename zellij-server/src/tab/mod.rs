@@ -9056,6 +9056,13 @@ impl Tab {
         }
     }
 
+    /// Cancel the held menu when the keyboard takes over, so releasing it cannot run a command.
+    pub(crate) fn dismiss_acme_context_menu(&mut self, client_id: ClientId) {
+        if self.acme_context_menus.remove(&client_id).is_some() {
+            self.set_force_render();
+        }
+    }
+
     pub fn clear_acme_hover_help(&mut self, client_id: ClientId) -> bool {
         if self.acme_hover_help.remove(&client_id).is_some() {
             self.set_force_render();

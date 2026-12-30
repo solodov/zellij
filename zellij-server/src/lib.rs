@@ -167,6 +167,11 @@ pub enum ServerInstruction {
     },
     DisconnectAllClientsExcept(ClientId, ExitReason),
     ChangeMode(ClientId, InputMode, Option<NotificationEnd>),
+    SyncScrollMode {
+        client_id: ClientId,
+        expected_mode: InputMode,
+        new_mode: InputMode,
+    },
     SyncPaneInputMode(ClientId, InputMode, Option<NotificationEnd>),
     ChangeModeForAllClients(InputMode),
     Reconfigure {
@@ -261,6 +266,25 @@ pub enum ServerInstruction {
     PopupStateChanged(ClientId, bool, bool),
 }
 
+/// Command modes share a color and hold workspace mouse input while shortcuts are active.
+pub(crate) fn is_acme_command_mode(mode: InputMode) -> bool {
+    matches!(
+        mode,
+        InputMode::Tmux
+            | InputMode::Pane
+            | InputMode::Tab
+            | InputMode::Resize
+            | InputMode::Move
+            | InputMode::Session
+    )
+}
+
+/// Pane-local search must not consume keys during a command or a deliberate lock.
+/// Unlock-first users have Locked as their base mode, so that is not a temporary lock.
+fn mode_suspends_pane_search(mode: InputMode, base_mode: InputMode) -> bool {
+    is_acme_command_mode(mode) || (mode == InputMode::Locked && base_mode != InputMode::Locked)
+}
+
 impl From<&ServerInstruction> for ServerContext {
     fn from(server_instruction: &ServerInstruction) -> Self {
         match *server_instruction {
@@ -294,9 +318,9 @@ impl From<&ServerInstruction> for ServerContext {
             ServerInstruction::DisconnectAllClientsExcept(..) => {
                 ServerContext::DisconnectAllClientsExcept
             },
-            ServerInstruction::ChangeMode(..) | ServerInstruction::SyncPaneInputMode(..) => {
-                ServerContext::ChangeMode
-            },
+            ServerInstruction::ChangeMode(..)
+            | ServerInstruction::SyncScrollMode { .. }
+            | ServerInstruction::SyncPaneInputMode(..) => ServerContext::ChangeMode,
             ServerInstruction::ChangeModeForAllClients(..) => {
                 ServerContext::ChangeModeForAllClients
             },
@@ -1210,6 +1234,37 @@ impl SessionMetaData {
     fn sync_pane_env(&mut self, env: &HashMap<String, String>) {
         self.applied_env.sync(env);
     }
+    /// Update key routing and tell Screen to render the new mode.
+    fn change_client_input_mode(
+        &mut self,
+        client_id: ClientId,
+        input_mode: InputMode,
+        completion: Option<NotificationEnd>,
+    ) {
+        let base_mode = self.session_configuration.get_client_default_input_mode(&client_id);
+        self.current_input_modes.insert(client_id, input_mode);
+        self.senders
+            .send_to_screen(ScreenInstruction::ChangeMode(
+                input_mode,
+                Some(base_mode),
+                client_id,
+                completion,
+            ))
+            .unwrap();
+    }
+
+    /// Apply an automatic scroll-mode change only if the client is still in the observed mode.
+    fn sync_scroll_mode(
+        &mut self,
+        client_id: ClientId,
+        expected_mode: InputMode,
+        new_mode: InputMode,
+    ) {
+        if self.current_input_modes.get(&client_id) == Some(&expected_mode) {
+            self.change_client_input_mode(client_id, new_mode, None);
+        }
+    }
+
     pub fn get_client_keybinds_and_mode(
         &self,
         client_id: &ClientId,
@@ -3058,6 +3113,22 @@ theme \"first\"
             session_data,
             client_id,
         );
+    }
+
+    #[test]
+    fn a_queued_scroll_mode_change_cannot_override_command_mode() {
+        let (data, screen_receiver, _) = test_session(session_configuration_with_one_client(""), None);
+        let mut data = data.write().unwrap();
+        let session = data.as_mut().unwrap();
+        session.change_client_input_mode(1, InputMode::Tmux, None);
+        session.sync_scroll_mode(1, InputMode::Normal, InputMode::Scroll);
+
+        assert_eq!(session.current_input_modes.get(&1), Some(&InputMode::Tmux));
+        assert!(matches!(
+            screen_receiver.try_recv().unwrap().0,
+            ScreenInstruction::ChangeMode(InputMode::Tmux, _, 1, None)
+        ));
+        assert!(screen_receiver.try_recv().is_err());
     }
 
     #[test]
@@ -5124,28 +5195,31 @@ pub fn start_server_impl(
             },
             ServerInstruction::ChangeMode(client_id, input_mode, completion) => {
                 let mut session_data = session_data.write().unwrap();
-                let session_data = session_data.as_mut().unwrap();
-                let base_mode = session_data
-                    .session_configuration
-                    .get_client_default_input_mode(&client_id);
                 session_data
-                    .current_input_modes
-                    .insert(client_id, input_mode);
-                session_data
-                    .senders
-                    .send_to_screen(ScreenInstruction::ChangeMode(
-                        input_mode,
-                        Some(base_mode),
-                        client_id,
-                        completion,
-                    ))
-                    .unwrap();
+                    .as_mut()
+                    .unwrap()
+                    .change_client_input_mode(client_id, input_mode, completion);
+            },
+            ServerInstruction::SyncScrollMode {
+                client_id,
+                expected_mode,
+                new_mode,
+            } => {
+                if let Some(session_data) = session_data.write().unwrap().as_mut() {
+                    session_data.sync_scroll_mode(client_id, expected_mode, new_mode);
+                }
             },
             ServerInstruction::SyncPaneInputMode(client_id, input_mode, _completion) => {
                 // Screen already applied this mode for the focused pane. Do not echo it back:
                 // by the time an echo arrived, focus could have moved to another pane.
                 if let Some(session_data) = session_data.write().unwrap().as_mut() {
-                    session_data.current_input_modes.insert(client_id, input_mode);
+                    // A queued pane mode cannot take over from a new command or lock.
+                    let pane_search_suspended = session_data
+                        .get_client_keybinds_and_mode(&client_id)
+                        .is_some_and(|(_, mode, base)| mode_suspends_pane_search(*mode, base));
+                    if !pane_search_suspended {
+                        session_data.current_input_modes.insert(client_id, input_mode);
+                    }
                 }
             },
             ServerInstruction::ChangeModeForAllClients(input_mode) => {
