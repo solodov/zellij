@@ -10,7 +10,12 @@ use std::fmt::Debug;
 use zellij_utils::input::actions::SearchDirection;
 use zellij_utils::position::Position;
 
-/// A regex match can extend above or below the viewport when its line soft-wraps.
+mod multiline;
+use multiline::MultilineFind;
+
+const MULTILINE_FIND_PREFIX: &str = r"\m";
+
+/// A match can extend above or below the viewport.
 fn repaint_search_match(output: &mut OutputBuffer, selection: &Selection, height: usize) {
     let start = selection.start.line().max(0) as usize;
     let end = selection.end.line().saturating_add(1).max(0) as usize;
@@ -160,13 +165,14 @@ pub struct SearchResult {
     find_origin: Option<u64>,
     find_case_insensitive_override: Option<bool>,
     regex: Option<Regex>,
+    multiline: Option<MultilineFind>,
     match_count: Option<usize>,
 }
 
 impl SearchResult {
     /// Empty queries have no status. Literal Look only records a total if it found nothing.
     pub(super) fn status(&self) -> Option<SearchStatus> {
-        if self.is_find() && !self.needle.is_empty() && self.regex.is_none() {
+        if self.is_find() && !self.find_pattern().is_empty() && self.regex.is_none() {
             Some(SearchStatus::InvalidRegex)
         } else {
             self.match_count.map(SearchStatus::MatchCount)
@@ -176,21 +182,39 @@ impl SearchResult {
         self.find_origin.is_some()
     }
 
+    fn is_multiline_find(&self) -> bool {
+        self.is_find() && self.needle.starts_with(MULTILINE_FIND_PREFIX)
+    }
+
+    fn find_pattern(&self) -> &str {
+        self.needle
+            .strip_prefix(MULTILINE_FIND_PREFIX)
+            .unwrap_or(&self.needle)
+    }
+
     /// Use smart case unless the user explicitly toggled case sensitivity in this Find session.
     fn find_case_insensitive(&self) -> bool {
         self.find_case_insensitive_override
-            .unwrap_or_else(|| !self.needle.chars().any(char::is_uppercase))
+            .unwrap_or_else(|| !self.find_pattern().chars().any(char::is_uppercase))
     }
 
+    /// Strip our opt-in prefix before compiling. Multiline Find preserves the meaning of
+    /// line anchors; dot still needs the regex flag `(?s)` to consume a newline.
     fn compile_find(&mut self) {
-        self.regex = (!self.needle.is_empty())
+        let pattern = self.find_pattern();
+        self.regex = (!pattern.is_empty())
             .then(|| {
-                RegexBuilder::new(&self.needle)
+                RegexBuilder::new(pattern)
+                    .multi_line(self.is_multiline_find())
                     .case_insensitive(self.find_case_insensitive())
                     .build()
                     .ok()
             })
             .flatten();
+        if self.regex.is_none() {
+            self.multiline = None;
+            self.match_count = None;
+        }
     }
     /// This is only used for Debug formatting Grid, which itself is only used
     /// for tests.
@@ -499,6 +523,11 @@ impl Grid {
         if self.search_results.regex.is_none() {
             return;
         }
+        if self.search_results.is_multiline_find() {
+            self.search_multiline(SearchDirection::Up);
+            self.is_scrolled = true;
+            return;
+        }
         let count = self.count_find_matches();
         if count > 0 {
             self.search_viewport();
@@ -615,6 +644,10 @@ impl Grid {
     }
 
     pub fn search_viewport(&mut self) {
+        if self.search_results.is_multiline_find() {
+            self.rebuild_multiline_find();
+            return;
+        }
         if self.search_results.is_find() {
             if self.search_results.regex.is_some() {
                 for ridx in 0..self.viewport.len() {
@@ -706,6 +739,11 @@ impl Grid {
 
     /// Update visible Find highlights after a one-row scroll without rescanning every line.
     pub(super) fn find_after_scroll(&mut self, direction: SearchDirection) -> bool {
+        if self.search_results.is_multiline_find() {
+            // Multiline navigation targets indexed matches, not newly introduced highlights.
+            self.multiline_after_scroll(direction);
+            return false;
+        }
         let toward_older = matches!(direction, SearchDirection::Up);
         let Some(last) = self.viewport.len().checked_sub(1) else {
             return false;
@@ -778,6 +816,10 @@ impl Grid {
     }
 
     fn refresh_find_count(&mut self) {
+        if self.search_results.is_multiline_find() {
+            // search_viewport will rebuild the shared index and its count together.
+            return;
+        }
         self.search_results.match_count = self
             .search_results
             .regex
@@ -786,6 +828,10 @@ impl Grid {
     }
 
     fn search_scrollbuffer(&mut self, dir: SearchDirection) {
+        if self.search_results.is_multiline_find() {
+            self.search_multiline(dir);
+            return;
+        }
         if matches!(
             self.search_results.status(),
             Some(SearchStatus::InvalidRegex | SearchStatus::MatchCount(0))

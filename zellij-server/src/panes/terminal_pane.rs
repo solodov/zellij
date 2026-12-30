@@ -284,6 +284,7 @@ impl Pane for TerminalPane {
             self.pending_pty_input.extend(bytes);
             return;
         }
+        self.grid.invalidate_multiline_find();
         if self.kitty_interceptor.is_ground() && memchr::memmem::find(&bytes, b"\x1b_").is_none() {
             let ends_in_escape = bytes.last() == Some(&0x1b);
             let head = if ends_in_escape {
@@ -602,6 +603,7 @@ impl Pane for TerminalPane {
             if rows < 1 || columns < 1 {
                 return Ok(None);
             }
+            self.grid.ensure_multiline_find();
             let full_redraw = self.grid.will_render_all_lines();
             match self.grid.render(content_x, content_y, &self.style) {
                 Ok(rendered_assets) => {
@@ -637,6 +639,7 @@ impl Pane for TerminalPane {
         let err_context = || format!("failed to render frame for client {client_id}");
         frame_params.omit_title = frame_params.omit_title
             && !(input_mode == InputMode::RenamePane && frame_params.is_main_client);
+        self.grid.ensure_multiline_find();
         let find_query = (input_mode == InputMode::EnterSearch
             && frame_params.is_main_client
             && !frame_params.blank_title)

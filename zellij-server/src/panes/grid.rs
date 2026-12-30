@@ -1083,7 +1083,7 @@ pub struct Grid {
     scrollback_epoch: u64,
     /// Rows dropped from the front of `lines_above` at the scrollback limit,
     /// since the pane was created.
-    lines_discarded: u64,
+    pub(super) lines_discarded: u64,
     pub mouse_mode: MouseMode,
     pub mouse_tracking: MouseTracking,
     pub focus_event_tracking: bool,
@@ -7381,6 +7381,12 @@ impl Row {
             cell.push_text_to(text);
         }
         text.extend(std::iter::repeat_n(' ', self.trailing_blanks as usize));
+    }
+
+    /// Byte length of the same text as `append_search_text`, including compressed blanks.
+    pub(super) fn search_text_len(&self) -> usize {
+        self.columns.iter().map(TerminalCharacter::utf8_len).sum::<usize>()
+            + self.trailing_blanks as usize
     }
 
     pub fn with_trailing_blanks(&self) -> Cow<'_, Row> {

@@ -553,6 +553,142 @@ fn explicit_find_case_toggle_outlasts_query_edits_but_not_the_session() {
 }
 
 #[test]
+fn multiline_find_is_opt_in_and_distinguishes_hard_breaks_from_soft_wraps() {
+    let mut pane = create_pane_with_content("AB界cd\r\nnext\r\n\r\nEND\r\n\\m", 5);
+    pane.start_find();
+    pane.update_search_term(r"^ab界cd$\n^next$");
+    assert_eq!(
+        pane.grid.search_results.status(),
+        Some(SearchStatus::MatchCount(0))
+    );
+
+    pane.update_search_term("\0");
+    pane.update_search_term(r"\m");
+    assert_eq!(pane.grid.search_results.status(), None);
+
+    pane.update_search_term(r"^ab界cd$\n^next$");
+    assert_eq!(found_ranges(&pane), vec![((0, 0), (2, 4))]);
+
+    pane.update_search_term("\0");
+    pane.update_search_term(r"\m^ab.*end$");
+    assert_eq!(
+        pane.grid.search_results.status(),
+        Some(SearchStatus::MatchCount(0))
+    );
+
+    pane.update_search_term("\0");
+    pane.update_search_term(r"\m(?s)^ab.*?end$");
+    assert_eq!(found_ranges(&pane), vec![((0, 0), (4, 3))]);
+
+    pane.update_search_term("\0");
+    pane.update_search_term(r"\\m");
+    assert_eq!(found_ranges(&pane), vec![((5, 0), (5, 2))]);
+}
+
+#[test]
+fn multiline_find_navigates_from_the_scrolled_origin_in_both_directions() {
+    let mut content = String::new();
+    for n in 0..40 {
+        if n % 10 == 0 {
+            content.push_str("hit\r\nnext\r\n");
+        } else {
+            content.push_str("filler\r\n");
+        }
+    }
+    let mut pane = create_pane_with_content(&content, 40);
+    for _ in 0..12 {
+        pane.grid.scroll_up_one_line();
+    }
+    let origin = pane.grid.find_viewport_end();
+    let active_line = |pane: &TerminalPane| {
+        let selection = pane.grid.search_results.active.unwrap();
+        let start = pane.grid.find_viewport_end() - pane.grid.viewport.len() as u64;
+        start.saturating_add_signed(selection.start.line() as i64)
+    };
+    pane.start_find();
+    pane.update_search_term(r"\m^hit\nnext$");
+    assert_eq!(
+        pane.grid.search_results.status(),
+        Some(SearchStatus::MatchCount(4))
+    );
+    assert_eq!(active_line(&pane), 22);
+    for expected in [11, 0, 33] {
+        pane.search_up();
+        assert_eq!(active_line(&pane), expected);
+    }
+    pane.search_down();
+    assert_eq!(active_line(&pane), 0);
+    pane.update_search_term("!");
+    assert_eq!(pane.grid.find_viewport_end(), origin);
+    assert!(pane.grid.search_results.active.is_none());
+    pane.search_up();
+    pane.search_down();
+    assert_eq!(pane.grid.find_viewport_end(), origin);
+    pane.update_search_term("\u{7f}");
+    assert_eq!(active_line(&pane), 22);
+}
+
+#[test]
+fn multiline_find_reprojects_cached_matches_when_wrapped_rows_scroll() {
+    let content = "filler\r\n界lineABCDEFGHIJ\r\n\r\nnext line\r\n".repeat(8);
+    let mut pane = create_pane_with_content(&content, 7);
+    pane.start_find();
+    pane.update_search_term(r"\m(?s)界line.*?next");
+    assert_eq!(
+        pane.grid.search_results.status(),
+        Some(SearchStatus::MatchCount(8))
+    );
+
+    // A fresh scan gives the reference projection after scrolling in either direction.
+    for up in [true, false] {
+        for _ in 0..15 {
+            if up {
+                pane.grid.scroll_up_one_line();
+            } else {
+                pane.grid.scroll_down_one_line();
+            }
+            let cached = found_ranges(&pane);
+            pane.grid.search_viewport();
+            assert_eq!(cached, found_ranges(&pane));
+            assert_eq!(
+                pane.grid.search_results.status(),
+                Some(SearchStatus::MatchCount(8))
+            );
+        }
+    }
+}
+
+#[test]
+fn multiline_find_refreshes_after_live_output_and_resize() {
+    let mut pane = create_pane_with_content("first\r\nlast", 40);
+    pane.start_find();
+    pane.update_search_term(r"\mfirst\nlast");
+    assert_eq!(found_ranges(&pane), vec![((0, 0), (1, 4))]);
+
+    pane.grid.scroll_down_one_line(); // Return to live output.
+    pane.handle_pty_bytes(b"\r\nfirst\r\nlast".to_vec());
+    pane.grid.ensure_multiline_find();
+    assert_eq!(
+        pane.grid.search_results.status(),
+        Some(SearchStatus::MatchCount(2))
+    );
+    assert_eq!(
+        found_ranges(&pane),
+        vec![((0, 0), (1, 4)), ((2, 0), (3, 4))]
+    );
+
+    pane.grid.change_size(10, 4);
+    assert_eq!(
+        pane.grid.search_results.status(),
+        Some(SearchStatus::MatchCount(2))
+    );
+    assert_eq!(
+        found_ranges(&pane),
+        vec![((0, 0), (2, 4)), ((3, 0), (5, 4))]
+    );
+}
+
+#[test]
 fn find_regex_sees_the_complete_line_at_both_viewport_edges() {
     let line = format!("prefix{}suffix", "7".repeat(60));
     let mut pane = create_pane_with_content(&line, 5);
