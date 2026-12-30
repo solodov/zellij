@@ -150,7 +150,7 @@ pub struct SearchResult {
     pub active: Option<Selection>,
     // What we are looking for
     pub needle: String,
-    // Does case matter?
+    // Literal search's case toggle. Find defaults to smart case instead.
     pub case_insensitive: bool,
     // Only search whole words, not parts inside a word
     pub whole_word_only: bool, // TODO
@@ -158,6 +158,7 @@ pub struct SearchResult {
     pub wrap_search: bool,
     // A Find session keeps its original viewport even when its query is empty or invalid.
     find_origin: Option<u64>,
+    find_case_insensitive_override: Option<bool>,
     regex: Option<Regex>,
     match_count: Option<usize>,
 }
@@ -175,11 +176,17 @@ impl SearchResult {
         self.find_origin.is_some()
     }
 
+    /// Use smart case unless the user explicitly toggled case sensitivity in this Find session.
+    fn find_case_insensitive(&self) -> bool {
+        self.find_case_insensitive_override
+            .unwrap_or_else(|| !self.needle.chars().any(char::is_uppercase))
+    }
+
     fn compile_find(&mut self) {
         self.regex = (!self.needle.is_empty())
             .then(|| {
                 RegexBuilder::new(&self.needle)
-                    .case_insensitive(self.case_insensitive)
+                    .case_insensitive(self.find_case_insensitive())
                     .build()
                     .ok()
             })
@@ -460,7 +467,7 @@ impl Grid {
         self.search_results.wrap_search = true;
     }
 
-    /// Rebuild the regex and select the first match starting backward from the original viewport.
+    /// Recompile with the edited query's smart case and select the nearest older match.
     /// Returns false when the pane is not in an editable Find session.
     pub(super) fn update_find(&mut self, needle: &str) -> bool {
         let Some(origin) = self.search_results.find_origin else {
@@ -471,7 +478,7 @@ impl Grid {
         }
         let wrap_search = self.search_results.wrap_search;
         let whole_word_only = self.search_results.whole_word_only;
-        let case_insensitive = self.search_results.case_insensitive;
+        let find_case_insensitive_override = self.search_results.find_case_insensitive_override;
         // Drop the previous results before moving back, so scrolling does not search stale text.
         self.clear_search();
         self.restore_find_viewport(origin);
@@ -480,7 +487,7 @@ impl Grid {
             find_origin: Some(origin),
             wrap_search,
             whole_word_only,
-            case_insensitive,
+            find_case_insensitive_override,
             ..Default::default()
         };
         self.search_results.compile_find();
@@ -736,10 +743,14 @@ impl Grid {
         found
     }
 
+    /// Flip the current case default. In Find, keep that choice until this session ends.
     pub fn toggle_search_case_sensitivity(&mut self) {
-        self.search_results.case_insensitive = !self.search_results.case_insensitive;
         if self.search_results.is_find() {
+            self.search_results.find_case_insensitive_override =
+                Some(!self.search_results.find_case_insensitive());
             self.search_results.compile_find();
+        } else {
+            self.search_results.case_insensitive = !self.search_results.case_insensitive;
         }
         self.refresh_find_count();
         for line in self.search_results.selections.drain(..) {

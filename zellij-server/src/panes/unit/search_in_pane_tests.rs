@@ -488,6 +488,71 @@ fn find_regex_respects_logical_line_boundaries_through_soft_wraps() {
 }
 
 #[test]
+fn find_recomputes_smart_case_as_the_query_changes_without_affecting_look() {
+    let mut pane = create_pane_with_content("erroT errot ERROT Errot", 40);
+    pane.start_find();
+    pane.update_search_term("erro");
+    let all_prefixes = vec![
+        ((0, 0), (0, 4)),
+        ((0, 6), (0, 10)),
+        ((0, 12), (0, 16)),
+        ((0, 18), (0, 22)),
+    ];
+    assert_eq!(found_ranges(&pane), all_prefixes);
+    assert_eq!(
+        pane.grid.search_results.status(),
+        Some(SearchStatus::MatchCount(4))
+    );
+
+    pane.update_search_term("T");
+    assert_eq!(found_ranges(&pane), vec![((0, 0), (0, 5))]);
+    assert_eq!(
+        pane.grid.search_results.status(),
+        Some(SearchStatus::MatchCount(1))
+    );
+
+    pane.update_search_term("\u{7f}");
+    assert_eq!(found_ranges(&pane), all_prefixes);
+
+    pane.set_search_term_from_position("errot", &Position::new(0, 6), 1);
+    assert_eq!(found_ranges(&pane), vec![((0, 6), (0, 11))]);
+}
+
+#[test]
+fn find_smart_case_supports_unicode_and_yields_to_inline_regex_flags() {
+    let mut pane = create_pane_with_content("é É", 40);
+    pane.start_find();
+    for (query, expected) in [
+        ("é", vec![((0, 0), (0, 1)), ((0, 2), (0, 3))]),
+        ("É", vec![((0, 2), (0, 3))]),
+        ("(?-i)é", vec![((0, 0), (0, 1))]),
+        ("(?i)É", vec![((0, 0), (0, 1)), ((0, 2), (0, 3))]),
+    ] {
+        pane.update_search_term("\0");
+        pane.update_search_term(query);
+        assert_eq!(found_ranges(&pane), expected, "{query}");
+    }
+}
+
+#[test]
+fn explicit_find_case_toggle_outlasts_query_edits_but_not_the_session() {
+    let mut pane = create_pane_with_content("error ERROR Error", 40);
+    pane.start_find();
+    pane.update_search_term("err");
+    pane.toggle_search_case_sensitivity();
+    assert_eq!(found_ranges(&pane), vec![((0, 0), (0, 3))]);
+    pane.update_search_term("or");
+    assert_eq!(found_ranges(&pane), vec![((0, 0), (0, 5))]);
+
+    pane.start_find();
+    pane.update_search_term("error");
+    assert_eq!(
+        found_ranges(&pane),
+        vec![((0, 0), (0, 5)), ((0, 6), (0, 11)), ((0, 12), (0, 17))]
+    );
+}
+
+#[test]
 fn find_regex_sees_the_complete_line_at_both_viewport_edges() {
     let line = format!("prefix{}suffix", "7".repeat(60));
     let mut pane = create_pane_with_content(&line, 5);
