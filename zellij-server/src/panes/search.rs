@@ -201,14 +201,16 @@ impl SearchResult {
             .unwrap_or_else(|| !self.find_pattern().chars().any(char::is_uppercase))
     }
 
-    /// Strip our opt-in prefix before compiling. Multiline Find preserves the meaning of
-    /// line anchors; dot still needs the regex flag `(?s)` to consume a newline.
+    /// Strip the opt-in prefix before compiling. Multiline Find lets dot cross real line
+    /// breaks and keeps anchors line-relative. Inline flags can override either default.
     fn compile_find(&mut self) {
         let pattern = self.find_pattern();
+        let multiline = self.is_multiline_find();
         self.regex = (!pattern.is_empty())
             .then(|| {
                 RegexBuilder::new(pattern)
-                    .multi_line(self.is_multiline_find())
+                    .multi_line(multiline)
+                    .dot_matches_new_line(multiline)
                     .case_insensitive(self.find_case_insensitive())
                     .build()
                     .ok()

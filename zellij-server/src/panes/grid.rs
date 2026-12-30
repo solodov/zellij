@@ -2572,7 +2572,9 @@ impl Grid {
                 self.pane_default_fg.map(AnsiCode::RgbCode),
                 self.pane_default_bg.map(AnsiCode::RgbCode),
             );
-            if selection.contains_row(character_chunk.y.saturating_sub(content_y))
+            // A cleared text selection still has row-zero endpoints, but shouldn't mask search.
+            if !selection.is_empty()
+                && selection.contains_row(character_chunk.y.saturating_sub(content_y))
             {
                 character_chunk.add_selection_and_colors(
                     HighlightSelection {

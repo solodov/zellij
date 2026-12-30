@@ -643,15 +643,26 @@ fn multiline_find_is_opt_in_and_distinguishes_hard_breaks_from_soft_wraps() {
     assert_eq!(found_ranges(&pane), vec![((0, 0), (2, 4))]);
 
     pane.update_search_term("\0");
-    pane.update_search_term(r"\m^ab.*end$");
+    pane.update_search_term(r"^ab.*?end$");
     assert_eq!(
         pane.grid.search_results.status(),
         Some(SearchStatus::MatchCount(0))
     );
 
     pane.update_search_term("\0");
-    pane.update_search_term(r"\m(?s)^ab.*?end$");
+    pane.update_search_term(r"\m^ab.*?end$");
     assert_eq!(found_ranges(&pane), vec![((0, 0), (4, 3))]);
+    assert_eq!(
+        pane.grid.search_results.status(),
+        Some(SearchStatus::MatchCount(1))
+    );
+
+    pane.update_search_term("\0");
+    pane.update_search_term(r"\m(?-s)^ab.*?end$");
+    assert_eq!(
+        pane.grid.search_results.status(),
+        Some(SearchStatus::MatchCount(0))
+    );
 
     pane.update_search_term("\0");
     pane.update_search_term(r"\\m");
@@ -706,7 +717,7 @@ fn multiline_find_reprojects_cached_matches_when_wrapped_rows_scroll() {
     let content = "filler\r\n界lineABCDEFGHIJ\r\n\r\nnext line\r\n".repeat(8);
     let mut pane = create_pane_with_content(&content, 7);
     pane.start_find();
-    pane.update_search_term(r"\m(?s)界line.*?next");
+    pane.update_search_term(r"\m界line.*?next");
     assert_eq!(
         pane.grid.search_results.status(),
         Some(SearchStatus::MatchCount(8))
