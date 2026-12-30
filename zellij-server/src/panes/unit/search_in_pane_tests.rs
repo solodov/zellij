@@ -1,7 +1,7 @@
 use super::super::TerminalPane;
 use crate::panes::kitty_graphics::KittyImageStore;
 use crate::panes::sixel::SixelImageStore;
-use crate::panes::LinkHandler;
+use crate::panes::{LinkHandler, SearchStatus};
 use crate::tab::Pane;
 use insta::assert_snapshot;
 use std::cell::RefCell;
@@ -478,6 +478,10 @@ fn find_regex_respects_logical_line_boundaries_through_soft_wraps() {
     pane.start_find();
     pane.update_search_term(r"^ab.cd[0-9]+$");
     assert_eq!(found_ranges(&pane), vec![((0, 0), (1, 2))]);
+    assert_eq!(
+        pane.grid.search_results.status(),
+        Some(SearchStatus::MatchCount(1))
+    );
     pane.update_search_term("\0");
     pane.update_search_term(r"^12$");
     assert!(found_ranges(&pane).is_empty());
@@ -523,9 +527,17 @@ fn find_edits_restart_at_the_original_scrolled_viewport_and_cycle_backward() {
         start.saturating_add_signed(selection.start.line() as i64)
     };
     assert_eq!(active_line(&pane), 20);
+    assert_eq!(
+        pane.grid.search_results.status(),
+        Some(SearchStatus::MatchCount(4))
+    );
     for expected in [10, 0, 30] {
         pane.search_up();
         assert_eq!(active_line(&pane), expected);
+        assert_eq!(
+            pane.grid.search_results.status(),
+            Some(SearchStatus::MatchCount(4))
+        );
     }
     pane.update_search_term("$");
     assert_eq!(pane.grid.find_viewport_end(), origin);
@@ -558,7 +570,10 @@ fn missing_find_pattern_keeps_the_viewport_and_disables_navigation() {
     assert!(pane.grid.find_viewport_end() < origin);
 
     pane.update_search_term(" not there");
-    assert_eq!(pane.grid.search_results.feedback(), Some("no matches"));
+    assert_eq!(
+        pane.grid.search_results.status(),
+        Some(SearchStatus::MatchCount(0))
+    );
     assert!(found_ranges(&pane).is_empty());
     for _ in 0..3 {
         pane.search_up();
@@ -570,7 +585,10 @@ fn missing_find_pattern_keeps_the_viewport_and_disables_navigation() {
     for _ in 0.." not there".len() {
         pane.update_search_term("\u{7f}");
     }
-    assert_eq!(pane.grid.search_results.feedback(), None);
+    assert_eq!(
+        pane.grid.search_results.status(),
+        Some(SearchStatus::MatchCount(1))
+    );
     assert!(pane.grid.search_results.active.is_some());
     assert!(pane.grid.dump_screen(false).contains("needle"));
 }
@@ -586,7 +604,10 @@ fn incomplete_find_clears_highlights_and_look_remains_literal() {
     );
     pane.search_up();
     pane.update_search_term("[");
-    assert_eq!(pane.grid.search_results.feedback(), Some("invalid regex"));
+    assert_eq!(
+        pane.grid.search_results.status(),
+        Some(SearchStatus::InvalidRegex)
+    );
     assert!(found_ranges(&pane).is_empty());
     pane.search_up();
     assert_eq!(pane.grid.search_results.active, None);

@@ -7375,6 +7375,14 @@ impl Row {
         self.trailing_blanks = 0;
         self.width = cached_width.and_then(|width| encode_width(width + restored));
     }
+    /// Append the row's text for matching without expanding its stored blank cells.
+    pub(super) fn append_search_text(&self, text: &mut String) {
+        for cell in &self.columns {
+            cell.push_text_to(text);
+        }
+        text.extend(std::iter::repeat_n(' ', self.trailing_blanks as usize));
+    }
+
     pub fn with_trailing_blanks(&self) -> Cow<'_, Row> {
         if self.trailing_blanks == 0 {
             Cow::Borrowed(self)

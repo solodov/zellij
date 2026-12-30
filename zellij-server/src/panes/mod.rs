@@ -25,6 +25,7 @@ pub use grid::*;
 pub use kitty_graphics::*;
 pub use link_handler::*;
 pub(crate) use plugin_pane::*;
+pub(crate) use search::SearchStatus;
 pub use selection::Selection;
 pub use sixel::*;
 pub(crate) use terminal_character::*;

@@ -57,7 +57,7 @@ impl Haystack {
         let mut cells = Vec::new();
         for (row, current) in rows {
             let mut column = 0;
-            for cell in &current.columns {
+            for cell in &current.with_trailing_blanks().columns {
                 cells.push(HaystackCell {
                     byte_start: text.len(),
                     row,
@@ -124,6 +124,24 @@ fn fold_case(text: &str) -> String {
     text.chars().flat_map(|c| c.to_lowercase()).collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SearchStatus {
+    InvalidRegex,
+    MatchCount(usize),
+}
+
+impl SearchStatus {
+    /// Feedback shown next to the query, including the total when the pattern is valid.
+    pub(crate) fn label(self) -> Cow<'static, str> {
+        match self {
+            Self::InvalidRegex => "invalid regex".into(),
+            Self::MatchCount(0) => "no matches".into(),
+            Self::MatchCount(1) => "1 match".into(),
+            Self::MatchCount(count) => format!("{count} matches").into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SearchResult {
     // What we have already found in the viewport
@@ -141,18 +159,16 @@ pub struct SearchResult {
     // A Find session keeps its original viewport even when its query is empty or invalid.
     find_origin: Option<u64>,
     regex: Option<Regex>,
-    no_matches: bool,
+    match_count: Option<usize>,
 }
 
 impl SearchResult {
-    /// Describe why navigation is unavailable. Empty queries do not need feedback.
-    pub(super) fn feedback(&self) -> Option<&'static str> {
+    /// Empty queries have no status. Literal Look only records a total if it found nothing.
+    pub(super) fn status(&self) -> Option<SearchStatus> {
         if self.is_find() && !self.needle.is_empty() && self.regex.is_none() {
-            Some("invalid regex")
-        } else if self.no_matches {
-            Some("no matches")
+            Some(SearchStatus::InvalidRegex)
         } else {
-            None
+            self.match_count.map(SearchStatus::MatchCount)
         }
     }
     pub(super) fn is_find(&self) -> bool {
@@ -476,27 +492,25 @@ impl Grid {
         if self.search_results.regex.is_none() {
             return;
         }
-        self.search_viewport();
-        // Probe offscreen text without moving the viewport. A missing pattern must not scroll,
-        // and repeated navigation should not rescan the same frozen buffer.
-        if self.search_results.selections.is_empty() && !self.find_matches_offscreen() {
-            self.search_results.no_matches = true;
-        } else {
+        let count = self.count_find_matches();
+        if count > 0 {
+            self.search_viewport();
             let origin = self.find_viewport_end();
             self.search_up();
             if self.search_results.active.is_none() {
                 // Scrolling can reflow an offscreen line, so its match may no longer be visible.
                 self.restore_find_viewport(origin);
             }
-            self.search_results.no_matches = self.search_results.active.is_none();
         }
+        self.search_results.match_count = Some(count);
         self.is_scrolled = true;
     }
 
-    /// Check the buffer a logical line at a time without moving or reflowing it.
-    fn find_matches_offscreen(&self) -> bool {
+    /// Count nonempty matches once per pattern across the retained buffer, including soft wraps.
+    /// This must not move the viewport: a missing pattern also leaves navigation disabled.
+    fn count_find_matches(&self) -> usize {
         let Some(regex) = &self.search_results.regex else {
-            return false;
+            return 0;
         };
         let mut rows = self
             .lines_above
@@ -505,24 +519,19 @@ impl Grid {
             .chain(&self.lines_below)
             .peekable();
         let mut text = String::new();
+        let mut count = 0;
         while let Some(first) = rows.next() {
             text.clear();
-            for cell in &first.columns {
-                cell.push_text_to(&mut text);
-            }
+            first.append_search_text(&mut text);
             while let Some(row) = rows.next_if(|row| !row.is_canonical) {
-                for cell in &row.columns {
-                    cell.push_text_to(&mut text);
-                }
+                row.append_search_text(&mut text);
             }
-            if regex
+            count += regex
                 .find_iter(&text)
-                .any(|m| self.search_results.accepts_match(&text, m.start(), m.end()))
-            {
-                return true;
-            }
+                .filter(|m| self.search_results.accepts_match(&text, m.start(), m.end()))
+                .count();
         }
-        false
+        count
     }
 
     fn restore_find_viewport(&mut self, origin: u64) {
@@ -550,6 +559,7 @@ impl Grid {
 
     pub fn set_search_string(&mut self, needle: &str) {
         self.search_results.needle = needle.to_string();
+        self.search_results.match_count = None;
         self.search_viewport();
         // If the current viewport does not contain any hits,
         // we jump around until we find something. Starting
@@ -560,7 +570,7 @@ impl Grid {
         if self.search_results.selections.is_empty() {
             self.search_down();
         }
-        self.search_results.no_matches = self.search_results.selections.is_empty();
+        self.search_results.match_count = self.search_results.selections.is_empty().then_some(0);
         // Look chooses an active match at the selected text when possible.
         self.search_results.active = None;
         self.is_scrolled = true;
@@ -728,10 +738,10 @@ impl Grid {
 
     pub fn toggle_search_case_sensitivity(&mut self) {
         self.search_results.case_insensitive = !self.search_results.case_insensitive;
-        self.search_results.no_matches = false;
         if self.search_results.is_find() {
             self.search_results.compile_find();
         }
+        self.refresh_find_count();
         for line in self.search_results.selections.drain(..) {
             repaint_search_match(&mut self.output_buffer, &line, self.height);
         }
@@ -746,7 +756,7 @@ impl Grid {
 
     pub fn toggle_search_whole_words(&mut self) {
         self.search_results.whole_word_only = !self.search_results.whole_word_only;
-        self.search_results.no_matches = false;
+        self.refresh_find_count();
         for line in self.search_results.selections.drain(..) {
             repaint_search_match(&mut self.output_buffer, &line, self.height);
         }
@@ -756,8 +766,20 @@ impl Grid {
         self.search_results.unset_active_selection_if_nonexistent();
     }
 
+    fn refresh_find_count(&mut self) {
+        self.search_results.match_count = self
+            .search_results
+            .regex
+            .as_ref()
+            .map(|_| self.count_find_matches());
+    }
+
     fn search_scrollbuffer(&mut self, dir: SearchDirection) {
-        if self.search_results.feedback().is_some() || self.search_results.needle.is_empty() {
+        if matches!(
+            self.search_results.status(),
+            Some(SearchStatus::InvalidRegex | SearchStatus::MatchCount(0))
+        ) || self.search_results.needle.is_empty()
+        {
             return;
         }
         let first_sel = self.search_results.selections.first();
@@ -786,6 +808,9 @@ impl Grid {
                 self.search_viewport_wrap(dir);
             }
         }
+        // Wrapping through the live end can unfreeze PTY output. Keep Find's counted buffer
+        // stable while cycling matches; leaving the search resumes live output as usual.
+        self.is_scrolled |= self.search_results.is_find();
     }
 
     fn search_viewport_again(

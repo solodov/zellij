@@ -1608,11 +1608,11 @@ fn acme_find_searches_the_menu_source_and_navigates_while_editing() {
     };
     assert!(render(&mut tab).contains("find: ▏"));
     tab.update_search_term(b"absent".to_vec(), client_id).unwrap();
-    assert!(render(&mut tab).contains("find: absent▏ [no matches]"));
+    assert!(render(&mut tab).contains("find: absent▏  no matches"));
     tab.update_search_term(vec![0], client_id).unwrap();
     tab.update_search_term(b"needle".to_vec(), client_id)
         .unwrap();
-    assert!(render(&mut tab).contains("find: needle▏"));
+    assert!(render(&mut tab).contains("find: needle▏  2 matches"));
 
     let click = Position::new(3, 5);
     tab.handle_mouse_event(&MouseEvent::new_right_press_event(click), client_id)

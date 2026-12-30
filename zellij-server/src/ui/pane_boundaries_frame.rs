@@ -1,7 +1,8 @@
 use crate::output::CharacterChunk;
 use crate::panes::grid::{SEARCH_MATCH_BACKGROUND, SEARCH_MATCH_FOREGROUND};
 use crate::panes::{
-    AnsiCode, CharacterStyles, RcCharacterStyles, TerminalCharacter, EMPTY_TERMINAL_CHARACTER,
+    AnsiCode, CharacterStyles, RcCharacterStyles, SearchStatus, TerminalCharacter,
+    EMPTY_TERMINAL_CHARACTER,
 };
 use crate::tab::GuestChoiceIndicator;
 use crate::ui::border_glyphs::{self, Corner};
@@ -116,7 +117,7 @@ pub(crate) fn render_acme_title_line_for_pane(
     width: usize,
     is_main_client: bool,
     title_mode: PaneTitleMode,
-    find_query: Option<(&str, Option<&str>)>,
+    find_query: Option<(&str, Option<SearchStatus>)>,
     title_status: PaneTitleStatus,
     status_trailing_spaces: usize,
 ) -> Vec<TerminalCharacter> {
@@ -218,21 +219,27 @@ pub(crate) fn render_acme_title_line_for_pane(
 }
 
 /// Reserve space for the caret and feedback, truncating the query from the start.
-fn find_prompt(query: &str, feedback: Option<&str>, width: usize) -> String {
+fn find_prompt(query: &str, status: Option<SearchStatus>, width: usize) -> String {
     const LABEL: &str = "find: ";
     const CARET: &str = "▏";
     let Some(query_width) = width.checked_sub(1) else {
         return String::new();
     };
-    let suffix = feedback.map_or_else(String::new, |status| {
-        let full = format!(" [{status}]");
-        if full.len() < query_width {
+    let suffix = status.map_or_else(String::new, |status| {
+        let full = format!("  {}", status.label());
+        if full.len() + LABEL.len() < query_width {
             full
-        } else if query_width >= 3 {
-            // Keep feedback visible in a narrow column without hiding the caret.
-            if status == "no matches" { "[0]" } else { "[!]" }.to_owned()
         } else {
-            String::new()
+            // Keep the status beside the caret in narrow panes without crowding out the query.
+            let compact = match status {
+                SearchStatus::MatchCount(count) => format!(" {count}"),
+                SearchStatus::InvalidRegex => " !".to_owned(),
+            };
+            if compact.len() < query_width {
+                compact
+            } else {
+                String::new()
+            }
         }
     });
     let available = query_width - suffix.len();
@@ -371,7 +378,7 @@ pub struct PaneFrame {
     acme_title: bool,
     title_mode: PaneTitleMode,
     title_status: PaneTitleStatus,
-    find_query: Option<(String, Option<&'static str>)>,
+    find_query: Option<(String, Option<SearchStatus>)>,
     is_pinned: bool,
     is_floating: bool,
     content_offset: Offset,
@@ -461,9 +468,13 @@ impl PaneFrame {
         self.has_attention = has_attention;
         self
     }
-    /// Replace the pane title with an editable query. An empty query still shows the prompt.
-    pub fn with_find_query(mut self, query: Option<&str>, feedback: Option<&'static str>) -> Self {
-        self.find_query = query.map(|query| (query.to_owned(), feedback));
+    /// Replace the title with the editable query and its inline status.
+    pub(crate) fn with_find_query(
+        mut self,
+        query: Option<&str>,
+        status: Option<SearchStatus>,
+    ) -> Self {
+        self.find_query = query.map(|query| (query.to_owned(), status));
         self
     }
     pub fn add_exit_status(&mut self, exit_status: Option<i32>) {
@@ -2403,6 +2414,38 @@ mod tests {
         let text = characters_to_string(&frame.render_one_line_title().unwrap());
         assert_eq!(text, " ■ find: …ery界▏↩   ");
         assert_eq!(graphemes::display_width(&text), 20);
+    }
+
+    #[test]
+    fn find_prompt_keeps_a_plain_status_next_to_the_caret() {
+        for (query, status, expected) in [
+            ("warn", SearchStatus::MatchCount(1), "find: warn▏  1 match"),
+            (
+                "error|warn",
+                SearchStatus::MatchCount(12),
+                "find: error|warn▏  12 matches",
+            ),
+            (
+                "absent",
+                SearchStatus::MatchCount(0),
+                "find: absent▏  no matches",
+            ),
+            (
+                "(abc",
+                SearchStatus::InvalidRegex,
+                "find: (abc▏  invalid regex",
+            ),
+        ] {
+            assert_eq!(find_prompt(query, Some(status), 40), expected);
+        }
+        assert_eq!(
+            find_prompt("long query", Some(SearchStatus::MatchCount(12)), 13),
+            "find: …ry▏ 12"
+        );
+        assert_eq!(
+            find_prompt("(abc", Some(SearchStatus::InvalidRegex), 13),
+            "find: (abc▏ !"
+        );
     }
 
     #[test]
