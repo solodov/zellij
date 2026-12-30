@@ -89,6 +89,7 @@ const ACME_ACTIVE_TITLE_BUTTON: char = '■';
 const ACME_INACTIVE_TITLE_BUTTON: char = '□';
 const ACME_WRAP_ENABLED_INDICATOR: char = '↩';
 const ACME_WRAP_DISABLED_INDICATOR: char = '→';
+const FIND_LABEL_FOREGROUND: AnsiCode = AnsiCode::RgbCode((0x75, 0x61, 0x89));
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PaneTitleMode {
@@ -174,20 +175,13 @@ pub(crate) fn render_acme_title_line_for_pane(
         title_width,
     );
     append_character(&mut line, &mut used_width, ' ', &title_style, title_width);
-    let prompt =
-        find_query.map(|(query, feedback)| find_prompt(query, feedback, title_width - used_width));
-    for (cluster, width) in graphemes::clusters(prompt.as_deref().unwrap_or(title)) {
-        if used_width + width > title_width {
-            break;
-        }
-        if width > 0 {
-            if let Some(cell) = TerminalCharacter::from_cluster(cluster, width, title_style.clone())
-            {
-                line.push(cell);
-                used_width += width;
-            }
-        }
-    }
+    let available = title_width - used_width;
+    used_width += match find_query {
+        Some((query, status)) => {
+            append_find_prompt(&mut line, query, status, &title_style, available)
+        },
+        None => append_title_text(&mut line, title, &title_style, available),
+    };
     append_character(&mut line, &mut used_width, ' ', &title_style, title_width);
 
     while used_width < title_width {
@@ -218,12 +212,40 @@ pub(crate) fn render_acme_title_line_for_pane(
     line
 }
 
-/// Reserve space for the caret and feedback, truncating the query from the start.
-fn find_prompt(query: &str, status: Option<SearchStatus>, width: usize) -> String {
+/// Append styled whole graphemes that fit in the available columns, returning the width used.
+fn append_title_text(
+    line: &mut Vec<TerminalCharacter>,
+    text: &str,
+    style: &RcCharacterStyles,
+    available: usize,
+) -> usize {
+    let mut used = 0;
+    for (cluster, width) in graphemes::clusters(text) {
+        if used + width > available {
+            break;
+        }
+        if width > 0 {
+            if let Some(cell) = TerminalCharacter::from_cluster(cluster, width, style.clone()) {
+                line.push(cell);
+                used += width;
+            }
+        }
+    }
+    used
+}
+
+/// Style the query and caret separately from their label and status, reserving space before truncation.
+fn append_find_prompt(
+    line: &mut Vec<TerminalCharacter>,
+    query: &str,
+    status: Option<SearchStatus>,
+    query_style: &RcCharacterStyles,
+    width: usize,
+) -> usize {
     const LABEL: &str = "find: ";
     const CARET: &str = "▏";
     let Some(query_width) = width.checked_sub(1) else {
-        return String::new();
+        return 0;
     };
     let suffix = status.map_or_else(String::new, |status| {
         let full = format!("  {}", status.label());
@@ -245,7 +267,15 @@ fn find_prompt(query: &str, status: Option<SearchStatus>, width: usize) -> Strin
     let available = query_width - suffix.len();
     let label = if available >= LABEL.len() { LABEL } else { "" };
     let text = graphemes::truncate_start(query, available - label.len(), "…");
-    format!("{label}{text}{CARET}{suffix}")
+    let mut label_style = query_style.clone();
+    label_style.update(|styles| {
+        styles.foreground = Some(FIND_LABEL_FOREGROUND);
+        styles.bold = Some(AnsiCode::Reset);
+    });
+    let mut used = append_title_text(line, label, &label_style, width);
+    used += append_title_text(line, &text, query_style, width - used);
+    used += append_title_text(line, CARET, query_style, width - used);
+    used + append_title_text(line, &suffix, &label_style, width - used)
 }
 
 fn acme_title_style(is_main_client: bool, title_mode: PaneTitleMode) -> RcCharacterStyles {
@@ -854,9 +884,8 @@ impl PaneFrame {
         }
     }
     fn render_title_left_side(&self, max_length: usize) -> Option<(Vec<TerminalCharacter>, usize)> {
-        if let Some((query, feedback)) = &self.find_query {
-            let prompt = find_prompt(query, *feedback, max_length.saturating_sub(2));
-            return (!prompt.is_empty()).then(|| self.plain_title_part(&prompt));
+        if let Some((query, status)) = &self.find_query {
+            return (max_length > 2).then(|| self.find_title_part(query, *status, max_length - 2));
         }
         let Some(marker) = self.attention_marker.as_ref() else {
             return self.render_text_left_side(&self.title, max_length);
@@ -1361,6 +1390,19 @@ impl PaneFrame {
             graphemes::display_width(&text),
         )
     }
+    /// Draw the Find prompt with the same single-cell padding as a plain frame title.
+    fn find_title_part(
+        &self,
+        query: &str,
+        status: Option<SearchStatus>,
+        available: usize,
+    ) -> (Vec<TerminalCharacter>, usize) {
+        let mut part = self.pane_title_characters(" ");
+        let query_style = part[0].styles.clone();
+        let width = append_find_prompt(&mut part, query, status, &query_style, available);
+        part.extend(self.pane_title_characters(" "));
+        (part, width + 2)
+    }
     fn bracketed_pane_title(&self, max_length: usize) -> Option<(Vec<TerminalCharacter>, usize)> {
         let title_padding = 2;
         if (self.title.is_empty() && self.find_query.is_none()) || max_length <= title_padding {
@@ -1388,11 +1430,14 @@ impl PaneFrame {
         });
         let marker_length = marker_part.as_ref().map(|(_, length)| *length).unwrap_or(0);
         let content_max_length = content_max_length.saturating_sub(marker_length);
-        let content = match &self.find_query {
-            Some((query, feedback)) => find_prompt(query, *feedback, content_max_length),
-            None => graphemes::truncate_end(&self.title, content_max_length, "…").into_owned(),
+        let (mut part, mut length) = match &self.find_query {
+            Some((query, status)) => self.find_title_part(query, *status, content_max_length),
+            None => self.plain_title_part(&graphemes::truncate_end(
+                &self.title,
+                content_max_length,
+                "…",
+            )),
         };
-        let (mut part, mut length) = self.plain_title_part(&content);
         if let Some((mut marker, marker_length)) = marker_part {
             part.append(&mut marker);
             length += marker_length;
@@ -2418,6 +2463,17 @@ mod tests {
 
     #[test]
     fn find_prompt_keeps_a_plain_status_next_to_the_caret() {
+        let render = |query, status, width| {
+            let mut title = vec![];
+            append_find_prompt(
+                &mut title,
+                query,
+                Some(status),
+                &RcCharacterStyles::reset(),
+                width,
+            );
+            characters_to_string(&title)
+        };
         for (query, status, expected) in [
             ("warn", SearchStatus::MatchCount(1), "find: warn▏  1 match"),
             (
@@ -2436,16 +2492,44 @@ mod tests {
                 "find: (abc▏  invalid regex",
             ),
         ] {
-            assert_eq!(find_prompt(query, Some(status), 40), expected);
+            assert_eq!(render(query, status, 40), expected);
         }
         assert_eq!(
-            find_prompt("long query", Some(SearchStatus::MatchCount(12)), 13),
+            render("long query", SearchStatus::MatchCount(12), 13),
             "find: …ry▏ 12"
         );
         assert_eq!(
-            find_prompt("(abc", Some(SearchStatus::InvalidRegex), 13),
+            render("(abc", SearchStatus::InvalidRegex, 13),
             "find: (abc▏ !"
         );
+    }
+
+    #[test]
+    fn find_label_and_status_are_muted_without_dimming_the_expression() {
+        for acme in [true, false] {
+            let mut frame = pane_frame_with(false, false, 40)
+                .with_find_query(Some("abc|xyz"), Some(SearchStatus::MatchCount(12)));
+            frame.acme_title = acme;
+            frame.should_draw_pane_frames = !acme;
+            frame.title_mode = PaneTitleMode::Search;
+
+            let title = frame.render_one_line_title().unwrap();
+            assert!(characters_to_string(&title).contains("find: abc|xyz▏  12 matches"));
+            for (character, color, bold) in [
+                ('f', FIND_LABEL_FOREGROUND, AnsiCode::Reset),
+                ('a', SEARCH_MATCH_FOREGROUND, AnsiCode::On),
+                ('▏', SEARCH_MATCH_FOREGROUND, AnsiCode::On),
+                ('1', FIND_LABEL_FOREGROUND, AnsiCode::Reset),
+            ] {
+                let cell = title
+                    .iter()
+                    .find(|cell| cell.character == character)
+                    .unwrap();
+                assert_eq!(cell.styles.foreground, Some(color));
+                assert_eq!(cell.styles.bold, Some(bold));
+                assert_eq!(cell.styles.background, Some(SEARCH_MATCH_BACKGROUND));
+            }
+        }
     }
 
     #[test]
@@ -2471,7 +2555,12 @@ mod tests {
                 assert!(title
                     .iter()
                     .all(|c| c.styles.background == Some(SEARCH_MATCH_BACKGROUND)));
-                assert_eq!(title[3].styles.foreground, Some(SEARCH_MATCH_FOREGROUND));
+                let query_character = if query.is_some() { '▏' } else { 'l' };
+                let query_cell = title
+                    .iter()
+                    .find(|cell| cell.character == query_character)
+                    .unwrap();
+                assert_eq!(query_cell.styles.foreground, Some(SEARCH_MATCH_FOREGROUND));
                 if acme {
                     assert_eq!(title[1].styles.foreground, Some(SEARCH_MATCH_FOREGROUND));
                     let wrap = title
