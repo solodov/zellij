@@ -297,7 +297,8 @@ fn acme_title_style(is_main_client: bool, title_mode: PaneTitleMode) -> RcCharac
         styles.background = Some(background);
         styles.foreground = Some(foreground);
         styles.underline = Some(AnsiCode::Underline(None));
-        styles.bold = Some(if is_main_client {
+        // On a search title the focus square is the only visual difference.
+        styles.bold = Some(if is_main_client || title_mode == PaneTitleMode::Search {
             AnsiCode::On
         } else {
             AnsiCode::Reset

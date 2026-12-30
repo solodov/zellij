@@ -39,7 +39,7 @@ use zellij_utils::{
     shared::make_terminal_title,
 };
 
-use crate::ui::pane_boundaries_frame::{FrameParams, PaneFrame};
+use crate::ui::pane_boundaries_frame::{FrameParams, PaneFrame, PaneTitleMode};
 
 pub const SELECTION_SCROLL_INTERVAL_MS: u64 = 10;
 
@@ -640,8 +640,23 @@ impl Pane for TerminalPane {
         frame_params.omit_title = frame_params.omit_title
             && !(input_mode == InputMode::RenamePane && frame_params.is_main_client);
         self.grid.ensure_multiline_find();
-        let find_query = (input_mode == InputMode::EnterSearch
-            && frame_params.is_main_client
+
+        // An unfocused Acme title follows the pane's saved search, not the focused pane's keys.
+        let unfocused_acme_title = !frame_params.is_main_client
+            && frame_params.acme_title
+            && !frame_params.should_draw_pane_frames;
+        let title_input_mode = if unfocused_acme_title {
+            if let Some(search) = self.search_mode {
+                frame_params.title_mode = PaneTitleMode::Search;
+                search.input_mode
+            } else {
+                InputMode::Normal
+            }
+        } else {
+            input_mode
+        };
+        let find_query = (title_input_mode == InputMode::EnterSearch
+            && (frame_params.is_main_client || unfocused_acme_title)
             && !frame_params.blank_title)
             .then_some(self.search_term.as_str());
         let normal_title = if self.pane_name.is_empty()
@@ -649,7 +664,7 @@ impl Pane for TerminalPane {
             && frame_params.is_main_client
         {
             String::from("Enter name...")
-        } else if input_mode == InputMode::Search && !self.search_term.is_empty() {
+        } else if title_input_mode == InputMode::Search && !self.search_term.is_empty() {
             let mut modifier_text = String::new();
             if self.grid.search_results.has_modifiers_set() {
                 let mut modifiers = Vec::new();
