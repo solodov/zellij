@@ -3,7 +3,9 @@ use crate::panes::terminal_character::AnsiCode;
 use crate::panes::PaneId;
 use crate::tab::Pane;
 use crate::ui::boundaries::Boundaries;
-use crate::ui::pane_boundaries_frame::{FrameParams, PaneTitleStatus, StackListEntry};
+use crate::ui::pane_boundaries_frame::{
+    FrameParams, PaneTitleMode, PaneTitleStatus, StackListEntry,
+};
 use crate::ClientId;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -469,10 +471,15 @@ impl<'a> PaneContentsAndUi<'a> {
                 None
             },
         };
-        let title_mode_highlight = matches!(
-            client_mode,
-            InputMode::Scroll | InputMode::EnterSearch | InputMode::Search
-        ) && pane_focused_for_client_id;
+        let title_mode = match client_mode {
+            InputMode::Scroll if pane_focused_for_client_id => PaneTitleMode::Scroll,
+            InputMode::EnterSearch | InputMode::Search
+                if pane_focused_for_client_id && matches!(self.pane.pid(), PaneId::Terminal(_)) =>
+            {
+                PaneTitleMode::Search
+            },
+            _ => PaneTitleMode::Normal,
+        };
         let frame_params = if session_is_mirrored {
             FrameParams {
                 focused_client,
@@ -490,7 +497,7 @@ impl<'a> PaneContentsAndUi<'a> {
                 frameless_title_fills_width: self.frameless_title_fills_width,
                 frameless_title_on_previous_line: self.frameless_title_on_previous_line,
                 acme_title: self.acme_title,
-                title_mode_highlight,
+                title_mode,
                 title_status,
                 force_render: self.force_render_frame,
                 pane_is_floating,
@@ -530,7 +537,7 @@ impl<'a> PaneContentsAndUi<'a> {
                 frameless_title_fills_width: self.frameless_title_fills_width,
                 frameless_title_on_previous_line: self.frameless_title_on_previous_line,
                 acme_title: self.acme_title,
-                title_mode_highlight,
+                title_mode,
                 title_status,
                 force_render: self.force_render_frame,
                 pane_is_floating,

@@ -1,4 +1,5 @@
 use crate::output::CharacterChunk;
+use crate::panes::grid::{SEARCH_MATCH_BACKGROUND, SEARCH_MATCH_FOREGROUND};
 use crate::panes::{
     AnsiCode, CharacterStyles, RcCharacterStyles, TerminalCharacter, EMPTY_TERMINAL_CHARACTER,
 };
@@ -88,21 +89,48 @@ const ACME_INACTIVE_TITLE_BUTTON: char = '□';
 const ACME_WRAP_ENABLED_INDICATOR: char = '↩';
 const ACME_WRAP_DISABLED_INDICATOR: char = '→';
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PaneTitleMode {
+    #[default]
+    Normal,
+    Scroll,
+    Search,
+}
+
+impl PaneTitleMode {
+    /// Return the title background and foreground. Search uses the same lavender as its matches.
+    fn colors(self, is_main_client: bool) -> (AnsiCode, AnsiCode) {
+        match self {
+            Self::Normal if is_main_client => (ACME_TITLE_BACKGROUND, ACME_ACTIVE_TITLE_FOREGROUND),
+            Self::Normal => (ACME_TITLE_BACKGROUND, ACME_INACTIVE_TITLE_FOREGROUND),
+            Self::Scroll if is_main_client => (MODE_TITLE_BACKGROUND, ACTIVE_MODE_TITLE_FOREGROUND),
+            Self::Scroll => (MODE_TITLE_BACKGROUND, INACTIVE_MODE_TITLE_FOREGROUND),
+            Self::Search => (SEARCH_MATCH_BACKGROUND, SEARCH_MATCH_FOREGROUND),
+        }
+    }
+}
+
+/// Render the Acme title and its controls using one mode palette.
 pub(crate) fn render_acme_title_line_for_pane(
     title: &str,
     width: usize,
     is_main_client: bool,
-    highlight_title_for_mode: bool,
+    title_mode: PaneTitleMode,
     find_query: Option<&str>,
     title_status: PaneTitleStatus,
     status_trailing_spaces: usize,
 ) -> Vec<TerminalCharacter> {
-    let title_style = acme_title_style(is_main_client, highlight_title_for_mode);
-    let button_style = acme_title_button_style(is_main_client, highlight_title_for_mode);
-    let status_style = acme_title_status_style(is_main_client, highlight_title_for_mode);
-    let wrap_style = title_status
-        .display_wrap_enabled
-        .map(|_| acme_title_wrap_indicator_style(is_main_client, highlight_title_for_mode));
+    let title_style = acme_title_style(is_main_client, title_mode);
+    let mut button_style = title_style.clone();
+    button_style.update(|styles| styles.bold = Some(AnsiCode::Reset));
+    let wrap_style = title_status.display_wrap_enabled.map(|_| {
+        let mut styles = title_style.clone();
+        styles.update(|styles| {
+            styles.bold = Some(AnsiCode::On);
+            styles.dim = Some(AnsiCode::Reset);
+        });
+        styles
+    });
     let status_width = if title_status.display_wrap_enabled.is_some() {
         pane_title_wrap_indicator_column(width, status_trailing_spaces)
             .map(|column| width - column)
@@ -175,11 +203,11 @@ pub(crate) fn render_acme_title_line_for_pane(
             line.push(TerminalCharacter::new_styled(' ', title_style.clone()));
             line.push(TerminalCharacter::new_styled(
                 title_status.spinner.unwrap_or(' '),
-                status_style,
+                button_style,
             ));
         } else if let Some(status) = title_status.spinner {
             line.push(TerminalCharacter::new_styled(' ', title_style.clone()));
-            line.push(TerminalCharacter::new_styled(status, status_style));
+            line.push(TerminalCharacter::new_styled(status, button_style));
         }
         for _ in 0..status_trailing_spaces {
             line.push(TerminalCharacter::new_styled(' ', title_style.clone()));
@@ -204,84 +232,18 @@ fn find_prompt(query: &str, width: usize) -> String {
     format!("{label}{text}{CARET}")
 }
 
-fn acme_title_style(is_main_client: bool, highlight_title_for_mode: bool) -> RcCharacterStyles {
-    let (background, active_foreground, inactive_foreground) = if highlight_title_for_mode {
-        (
-            MODE_TITLE_BACKGROUND,
-            ACTIVE_MODE_TITLE_FOREGROUND,
-            INACTIVE_MODE_TITLE_FOREGROUND,
-        )
-    } else {
-        (
-            ACME_TITLE_BACKGROUND,
-            ACME_ACTIVE_TITLE_FOREGROUND,
-            ACME_INACTIVE_TITLE_FOREGROUND,
-        )
-    };
+fn acme_title_style(is_main_client: bool, title_mode: PaneTitleMode) -> RcCharacterStyles {
+    let (background, foreground) = title_mode.colors(is_main_client);
     let mut styles = RcCharacterStyles::reset();
     styles.update(|styles| {
         styles.background = Some(background);
-        styles.foreground = Some(if is_main_client {
-            active_foreground
-        } else {
-            inactive_foreground
-        });
+        styles.foreground = Some(foreground);
         styles.underline = Some(AnsiCode::Underline(None));
-        if is_main_client {
-            styles.bold = Some(AnsiCode::On);
+        styles.bold = Some(if is_main_client {
+            AnsiCode::On
         } else {
-            styles.bold = Some(AnsiCode::Reset);
-        }
-    });
-    styles
-}
-
-fn acme_title_button_style(
-    is_main_client: bool,
-    highlight_title_for_mode: bool,
-) -> RcCharacterStyles {
-    let mut styles = acme_title_style(is_main_client, highlight_title_for_mode);
-    styles.update(|styles| {
-        styles.bold = Some(AnsiCode::Reset);
-    });
-    styles
-}
-
-fn acme_title_status_style(
-    is_main_client: bool,
-    highlight_title_for_mode: bool,
-) -> RcCharacterStyles {
-    acme_title_button_style(is_main_client, highlight_title_for_mode)
-}
-
-fn acme_title_wrap_indicator_style(
-    is_main_client: bool,
-    highlight_title_for_mode: bool,
-) -> RcCharacterStyles {
-    let mut styles = RcCharacterStyles::reset();
-    let (background, active_foreground, inactive_foreground) = if highlight_title_for_mode {
-        (
-            MODE_TITLE_BACKGROUND,
-            ACTIVE_MODE_TITLE_FOREGROUND,
-            INACTIVE_MODE_TITLE_FOREGROUND,
-        )
-    } else {
-        (
-            ACME_TITLE_BACKGROUND,
-            ACME_ACTIVE_TITLE_FOREGROUND,
-            ACME_INACTIVE_TITLE_FOREGROUND,
-        )
-    };
-    styles.update(|styles| {
-        styles.background = Some(background);
-        styles.foreground = Some(if is_main_client {
-            active_foreground
-        } else {
-            inactive_foreground
+            AnsiCode::Reset
         });
-        styles.bold = Some(AnsiCode::On);
-        styles.dim = Some(AnsiCode::Reset);
-        styles.underline = Some(AnsiCode::Underline(None));
     });
     styles
 }
@@ -357,7 +319,7 @@ pub struct FrameParams {
     pub frameless_title_fills_width: bool,
     pub frameless_title_on_previous_line: bool,
     pub acme_title: bool,
-    pub title_mode_highlight: bool,
+    pub title_mode: PaneTitleMode,
     pub title_status: PaneTitleStatus,
     pub force_render: bool,
     pub pane_is_floating: bool,
@@ -398,7 +360,7 @@ pub struct PaneFrame {
     frameless_title_fills_width: bool,
     frameless_title_on_previous_line: bool,
     acme_title: bool,
-    title_mode_highlight: bool,
+    title_mode: PaneTitleMode,
     title_status: PaneTitleStatus,
     find_query: Option<String>,
     is_pinned: bool,
@@ -454,7 +416,7 @@ impl PaneFrame {
             frameless_title_fills_width: frame_params.frameless_title_fills_width,
             frameless_title_on_previous_line: frame_params.frameless_title_on_previous_line,
             acme_title: frame_params.acme_title,
-            title_mode_highlight: frame_params.title_mode_highlight,
+            title_mode: frame_params.title_mode,
             title_status: frame_params.title_status,
             find_query: None,
             is_pinned: false,
@@ -542,18 +504,24 @@ impl PaneFrame {
             Corner::TopRight | Corner::BottomRight => self.border_style.right,
         }
     }
-    fn title_is_highlighted_for_scroll(&self) -> bool {
-        self.title_mode_highlight || self.scroll_position.0 > 0
+    /// A scrolled viewport gets scroll colors unless an active search takes precedence.
+    fn effective_title_mode(&self) -> PaneTitleMode {
+        match self.title_mode {
+            PaneTitleMode::Normal if self.scroll_position.0 > 0 => PaneTitleMode::Scroll,
+            mode => mode,
+        }
     }
     fn title_line_characters(&self, characters: &str) -> Vec<TerminalCharacter> {
-        if self.title_is_highlighted_for_scroll() {
-            let (foreground, bold) = if self.is_main_client {
-                (ACTIVE_MODE_TITLE_FOREGROUND, AnsiCode::On)
+        let mode = self.effective_title_mode();
+        if mode != PaneTitleMode::Normal {
+            let (background, foreground) = mode.colors(self.is_main_client);
+            let bold = if self.is_main_client {
+                AnsiCode::On
             } else {
-                (INACTIVE_MODE_TITLE_FOREGROUND, AnsiCode::Reset)
+                AnsiCode::Reset
             };
             styled_characters(characters, |styles| {
-                styles.background = Some(MODE_TITLE_BACKGROUND);
+                styles.background = Some(background);
                 styles.foreground = Some(foreground);
                 styles.bold = Some(bold);
             })
@@ -572,11 +540,15 @@ impl PaneFrame {
             for character in &mut title_line {
                 character.styles.update(apply_attention_colors);
             }
-        } else if self.title_is_highlighted_for_scroll() {
-            for character in &mut title_line {
-                character.styles.update(|styles| {
-                    styles.background = Some(MODE_TITLE_BACKGROUND);
-                });
+        } else {
+            let mode = self.effective_title_mode();
+            if mode != PaneTitleMode::Normal {
+                let (background, _) = mode.colors(self.is_main_client);
+                for character in &mut title_line {
+                    character
+                        .styles
+                        .update(|styles| styles.background = Some(background));
+                }
             }
         }
         title_line
@@ -1332,7 +1304,7 @@ impl PaneFrame {
             &self.title,
             self.geom.cols,
             self.is_main_client,
-            self.title_is_highlighted_for_scroll(),
+            self.effective_title_mode(),
             self.find_query.as_deref(),
             self.title_status,
             self.title_status_trailing_spaces(),
@@ -1977,7 +1949,7 @@ mod tests {
                 frameless_title_fills_width: false,
                 frameless_title_on_previous_line: false,
                 acme_title: false,
-                title_mode_highlight: false,
+                title_mode: PaneTitleMode::Normal,
                 title_status: PaneTitleStatus::default(),
                 force_render: false,
                 pane_is_floating: is_floating,
@@ -2320,14 +2292,18 @@ mod tests {
     #[test]
     fn attention_recolors_titles_without_changing_text_or_selection_style() {
         for active in [false, true] {
-            for mode in [false, true] {
+            for mode in [
+                PaneTitleMode::Normal,
+                PaneTitleMode::Scroll,
+                PaneTitleMode::Search,
+            ] {
                 for cols in [1, 4, 16, 40] {
                     let mut frame = pane_frame_with(false, false, cols);
                     frame.title = "shiny 日本語".to_owned();
                     frame.should_draw_pane_frames = false;
                     frame.acme_title = true;
                     frame.is_main_client = active;
-                    frame.title_mode_highlight = mode;
+                    frame.title_mode = mode;
                     let normal = frame.render_one_line_title().unwrap();
                     frame.has_attention = true;
                     let highlighted = frame.render_one_line_title().unwrap();
@@ -2418,12 +2394,53 @@ mod tests {
     }
 
     #[test]
+    fn search_titles_use_match_colors_even_in_scrollback() {
+        for acme in [true, false] {
+            let mut frame = pane_frame_with(false, false, 32);
+            frame.acme_title = acme;
+            frame.should_draw_pane_frames = !acme;
+            frame.scroll_position = (3, 12);
+            frame.title = "look: error".to_owned();
+            frame.title_mode = PaneTitleMode::Search;
+            frame.title_status.display_wrap_enabled = Some(true);
+
+            for query in [None, Some("error|warn")] {
+                frame = frame.with_find_query(query);
+                let title = frame.render_one_line_title().unwrap();
+                let text = characters_to_string(&title);
+                assert!(text.contains(if query.is_some() {
+                    "find: error|warn▏"
+                } else {
+                    "look: error"
+                }));
+                assert!(title
+                    .iter()
+                    .all(|c| c.styles.background == Some(SEARCH_MATCH_BACKGROUND)));
+                assert_eq!(title[3].styles.foreground, Some(SEARCH_MATCH_FOREGROUND));
+                if acme {
+                    assert_eq!(title[1].styles.foreground, Some(SEARCH_MATCH_FOREGROUND));
+                    let wrap = title
+                        .iter()
+                        .find(|c| c.character == ACME_WRAP_ENABLED_INDICATOR)
+                        .unwrap();
+                    assert_eq!(wrap.styles.foreground, Some(SEARCH_MATCH_FOREGROUND));
+                }
+            }
+
+            frame = frame.with_find_query(None);
+            frame.title_mode = PaneTitleMode::Normal;
+            let title = frame.render_one_line_title().unwrap();
+            assert_eq!(title[0].styles.background, Some(MODE_TITLE_BACKGROUND));
+        }
+    }
+
+    #[test]
     fn acme_scroll_mode_highlights_active_title_with_mode_colors() {
         let mut frame = pane_frame_with(false, false, 16);
         frame.title = "termflow".to_owned();
         frame.should_draw_pane_frames = false;
         frame.acme_title = true;
-        frame.title_mode_highlight = true;
+        frame.title_mode = PaneTitleMode::Scroll;
 
         let title_line = frame.render_one_line_title().unwrap();
         assert_eq!(characters_to_string(&title_line), " ■ termflow     ");
@@ -2446,7 +2463,7 @@ mod tests {
     fn scroll_mode_highlights_full_frame_pane_title_with_mode_colors() {
         let mut frame = pane_frame_with(false, false, 16);
         frame.title = "termflow".to_owned();
-        frame.title_mode_highlight = true;
+        frame.title_mode = PaneTitleMode::Scroll;
 
         let title_line = frame.render_one_line_title().unwrap();
         assert_eq!(title_line[1].styles.background, Some(MODE_TITLE_BACKGROUND));

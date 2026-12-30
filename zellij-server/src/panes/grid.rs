@@ -49,8 +49,8 @@ const MAX_XTGETTCAP_BYTES: usize = 4096;
 const MAX_NESTED_FRAME_BYTES: usize = 1_048_576;
 // Acme-like selection uses a soft background while preserving foreground colors.
 const TEXT_SELECTION_BACKGROUND: AnsiCode = AnsiCode::RgbCode((0xed, 0xee, 0xa6));
-const SEARCH_MATCH_BACKGROUND: AnsiCode = AnsiCode::RgbCode((0xf3, 0xea, 0xff));
-const SEARCH_MATCH_FOREGROUND: AnsiCode = AnsiCode::RgbCode((0x5b, 0x3a, 0x77));
+pub(crate) const SEARCH_MATCH_BACKGROUND: AnsiCode = AnsiCode::RgbCode((0xf3, 0xea, 0xff));
+pub(crate) const SEARCH_MATCH_FOREGROUND: AnsiCode = AnsiCode::RgbCode((0x5b, 0x3a, 0x77));
 const ACTIVE_SEARCH_MATCH_BACKGROUND: AnsiCode = AnsiCode::RgbCode((0x91, 0x61, 0xc9));
 const ACTIVE_SEARCH_MATCH_FOREGROUND: AnsiCode = AnsiCode::RgbCode((0xff, 0xf8, 0xe8));
 
