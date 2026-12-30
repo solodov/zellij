@@ -87,6 +87,7 @@ pub struct MouseEffect {
     pub group_add: Option<PaneId>,
     pub ungroup: bool,
     pub suppress_scroll_mode_sync: bool,
+    pub(crate) started_pane_search: bool,
     pub open_context_menu: Option<ContextMenuRequest>,
     pub run_actions: Option<Vec<Action>>,
     pub(crate) acme_pane_tab_drop: Option<PaneId>,
@@ -2327,6 +2328,10 @@ impl MouseHandler {
                         AcmeContextMenuAction::Look | AcmeContextMenuAction::Find
                     ) {
                         mouse_effect = MouseEffect::state_changed().suppress_scroll_mode_sync();
+                        mouse_effect.started_pane_search = matches!(
+                            tab.get_client_input_mode(client_id),
+                            Some(InputMode::EnterSearch | InputMode::Search)
+                        );
                     }
                 }
                 // The menu is drawn outside pane buffers. Force the panes to repaint so the
@@ -3417,7 +3422,9 @@ impl MouseHandler {
         if !ctx.acme_ui || details.on_frame || !matches!(pane_id, PaneId::Terminal(_)) {
             return None;
         }
-        if matches!(ctx.input_mode, InputMode::EnterSearch | InputMode::Search) {
+        if matches!(ctx.input_mode, InputMode::EnterSearch | InputMode::Search)
+            && ctx.active_pane_id == Some(pane_id)
+        {
             if event.left {
                 return Some(MouseAction::SearchDown);
             }

@@ -662,6 +662,9 @@ impl Pane for TerminalPane {
                 modifier_text.push_str(&modifiers.join(" "));
                 modifier_text.push(']');
             }
+            if let Some(status) = self.grid.search_results.feedback() {
+                modifier_text.push_str(&format!(" [{status}]"));
+            }
             format!("look: {}{}", self.search_term, modifier_text)
         } else {
             self.current_title()
@@ -702,7 +705,7 @@ impl Pane for TerminalPane {
         )
         .is_pinned(is_pinned)
         .with_attention(self.has_attention)
-        .with_find_query(find_query);
+        .with_find_query(find_query, self.grid.search_results.feedback());
         if !frame_params_blank_title {
             frame.set_attention_marker(self.frame_attention_marker());
         }
@@ -1323,6 +1326,7 @@ impl Pane for TerminalPane {
     fn clear_search(&mut self) {
         self.grid.clear_search();
         self.search_term.clear();
+        self.set_should_render(true);
     }
     fn is_alternate_mode_active(&self) -> bool {
         self.grid.is_alternate_mode_active()

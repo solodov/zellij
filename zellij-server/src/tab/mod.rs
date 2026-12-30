@@ -9172,11 +9172,8 @@ impl Tab {
 
     /// Capture the active pane's search origin before switching the client to query entry.
     pub fn start_find(&mut self, client_id: ClientId) {
-        // If the mouse opened Find, the tab has already started it before the mode round trip.
-        if self.get_client_input_mode(client_id) != Some(InputMode::EnterSearch) {
-            if let Some(pane) = self.get_active_pane_or_floating_pane_mut(client_id) {
-                pane.start_find();
-            }
+        if let Some(pane) = self.get_active_pane_or_floating_pane_mut(client_id) {
+            pane.start_find();
         }
     }
 
@@ -9262,7 +9259,14 @@ impl Tab {
 
     /// Clear the search without moving the viewport. At the live end, resume buffered output.
     pub fn clear_search(&mut self, client_id: ClientId) {
-        let Some(pane) = self.get_active_pane_or_floating_pane_mut(client_id) else {
+        if let Some(pane_id) = self.get_active_pane_id(client_id) {
+            self.clear_search_in_pane(pane_id);
+        }
+    }
+
+    /// Clear a pane's search even after focus has moved to a different pane.
+    pub(crate) fn clear_search_in_pane(&mut self, pane_id: PaneId) {
+        let Some(pane) = self.get_pane_with_id_mut(pane_id) else {
             return;
         };
         pane.clear_search();

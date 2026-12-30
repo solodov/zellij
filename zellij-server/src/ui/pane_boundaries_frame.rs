@@ -116,7 +116,7 @@ pub(crate) fn render_acme_title_line_for_pane(
     width: usize,
     is_main_client: bool,
     title_mode: PaneTitleMode,
-    find_query: Option<&str>,
+    find_query: Option<(&str, Option<&str>)>,
     title_status: PaneTitleStatus,
     status_trailing_spaces: usize,
 ) -> Vec<TerminalCharacter> {
@@ -173,7 +173,8 @@ pub(crate) fn render_acme_title_line_for_pane(
         title_width,
     );
     append_character(&mut line, &mut used_width, ' ', &title_style, title_width);
-    let prompt = find_query.map(|query| find_prompt(query, title_width - used_width));
+    let prompt =
+        find_query.map(|(query, feedback)| find_prompt(query, feedback, title_width - used_width));
     for (cluster, width) in graphemes::clusters(prompt.as_deref().unwrap_or(title)) {
         if used_width + width > title_width {
             break;
@@ -216,20 +217,28 @@ pub(crate) fn render_acme_title_line_for_pane(
     line
 }
 
-/// Keep the end of the query and its caret in view when the pane title is too narrow.
-fn find_prompt(query: &str, width: usize) -> String {
+/// Reserve space for the caret and feedback, truncating the query from the start.
+fn find_prompt(query: &str, feedback: Option<&str>, width: usize) -> String {
     const LABEL: &str = "find: ";
     const CARET: &str = "▏";
     let Some(query_width) = width.checked_sub(1) else {
         return String::new();
     };
-    let label = if query_width >= LABEL.len() {
-        LABEL
-    } else {
-        ""
-    };
-    let text = graphemes::truncate_start(query, query_width - label.len(), "…");
-    format!("{label}{text}{CARET}")
+    let suffix = feedback.map_or_else(String::new, |status| {
+        let full = format!(" [{status}]");
+        if full.len() < query_width {
+            full
+        } else if query_width >= 3 {
+            // Keep feedback visible in a narrow column without hiding the caret.
+            if status == "no matches" { "[0]" } else { "[!]" }.to_owned()
+        } else {
+            String::new()
+        }
+    });
+    let available = query_width - suffix.len();
+    let label = if available >= LABEL.len() { LABEL } else { "" };
+    let text = graphemes::truncate_start(query, available - label.len(), "…");
+    format!("{label}{text}{CARET}{suffix}")
 }
 
 fn acme_title_style(is_main_client: bool, title_mode: PaneTitleMode) -> RcCharacterStyles {
@@ -362,7 +371,7 @@ pub struct PaneFrame {
     acme_title: bool,
     title_mode: PaneTitleMode,
     title_status: PaneTitleStatus,
-    find_query: Option<String>,
+    find_query: Option<(String, Option<&'static str>)>,
     is_pinned: bool,
     is_floating: bool,
     content_offset: Offset,
@@ -453,8 +462,8 @@ impl PaneFrame {
         self
     }
     /// Replace the pane title with an editable query. An empty query still shows the prompt.
-    pub fn with_find_query(mut self, query: Option<&str>) -> Self {
-        self.find_query = query.map(str::to_owned);
+    pub fn with_find_query(mut self, query: Option<&str>, feedback: Option<&'static str>) -> Self {
+        self.find_query = query.map(|query| (query.to_owned(), feedback));
         self
     }
     pub fn add_exit_status(&mut self, exit_status: Option<i32>) {
@@ -834,8 +843,8 @@ impl PaneFrame {
         }
     }
     fn render_title_left_side(&self, max_length: usize) -> Option<(Vec<TerminalCharacter>, usize)> {
-        if let Some(query) = &self.find_query {
-            let prompt = find_prompt(query, max_length.saturating_sub(2));
+        if let Some((query, feedback)) = &self.find_query {
+            let prompt = find_prompt(query, *feedback, max_length.saturating_sub(2));
             return (!prompt.is_empty()).then(|| self.plain_title_part(&prompt));
         }
         let Some(marker) = self.attention_marker.as_ref() else {
@@ -1305,7 +1314,9 @@ impl PaneFrame {
             self.geom.cols,
             self.is_main_client,
             self.effective_title_mode(),
-            self.find_query.as_deref(),
+            self.find_query
+                .as_ref()
+                .map(|(query, feedback)| (query.as_str(), *feedback)),
             self.title_status,
             self.title_status_trailing_spaces(),
         )
@@ -1367,7 +1378,7 @@ impl PaneFrame {
         let marker_length = marker_part.as_ref().map(|(_, length)| *length).unwrap_or(0);
         let content_max_length = content_max_length.saturating_sub(marker_length);
         let content = match &self.find_query {
-            Some(query) => find_prompt(query, content_max_length),
+            Some((query, feedback)) => find_prompt(query, *feedback, content_max_length),
             None => graphemes::truncate_end(&self.title, content_max_length, "…").into_owned(),
         };
         let (mut part, mut length) = self.plain_title_part(&content);
@@ -2383,7 +2394,8 @@ mod tests {
 
     #[test]
     fn acme_find_prompt_keeps_query_end_and_caret_visible_beside_wrap_indicator() {
-        let mut frame = pane_frame_with(false, false, 20).with_find_query(Some("long query界"));
+        let mut frame =
+            pane_frame_with(false, false, 20).with_find_query(Some("long query界"), None);
         frame.should_draw_pane_frames = false;
         frame.acme_title = true;
         frame.title_status.display_wrap_enabled = Some(true);
@@ -2405,7 +2417,7 @@ mod tests {
             frame.title_status.display_wrap_enabled = Some(true);
 
             for query in [None, Some("error|warn")] {
-                frame = frame.with_find_query(query);
+                frame = frame.with_find_query(query, None);
                 let title = frame.render_one_line_title().unwrap();
                 let text = characters_to_string(&title);
                 assert!(text.contains(if query.is_some() {
@@ -2427,7 +2439,7 @@ mod tests {
                 }
             }
 
-            frame = frame.with_find_query(None);
+            frame = frame.with_find_query(None, None);
             frame.title_mode = PaneTitleMode::Normal;
             let title = frame.render_one_line_title().unwrap();
             assert_eq!(title[0].styles.background, Some(MODE_TITLE_BACKGROUND));

@@ -141,9 +141,20 @@ pub struct SearchResult {
     // A Find session keeps its original viewport even when its query is empty or invalid.
     find_origin: Option<u64>,
     regex: Option<Regex>,
+    no_matches: bool,
 }
 
 impl SearchResult {
+    /// Describe why navigation is unavailable. Empty queries do not need feedback.
+    pub(super) fn feedback(&self) -> Option<&'static str> {
+        if self.is_find() && !self.needle.is_empty() && self.regex.is_none() {
+            Some("invalid regex")
+        } else if self.no_matches {
+            Some("no matches")
+        } else {
+            None
+        }
+    }
     pub(super) fn is_find(&self) -> bool {
         self.find_origin.is_some()
     }
@@ -433,7 +444,8 @@ impl Grid {
         self.search_results.wrap_search = true;
     }
 
-    /// Rebuild the regex and reset navigation to the original viewport. Returns false for Look.
+    /// Rebuild the regex and select the first match starting backward from the original viewport.
+    /// Returns false when the pane is not in an editable Find session.
     pub(super) fn update_find(&mut self, needle: &str) -> bool {
         let Some(origin) = self.search_results.find_origin else {
             return false;
@@ -456,9 +468,61 @@ impl Grid {
             ..Default::default()
         };
         self.search_results.compile_find();
-        self.search_viewport();
-        self.is_scrolled |= self.search_results.regex.is_some();
+        self.select_first_find_match();
         true
+    }
+
+    fn select_first_find_match(&mut self) {
+        if self.search_results.regex.is_none() {
+            return;
+        }
+        self.search_viewport();
+        // Probe offscreen text without moving the viewport. A missing pattern must not scroll,
+        // and repeated navigation should not rescan the same frozen buffer.
+        if self.search_results.selections.is_empty() && !self.find_matches_offscreen() {
+            self.search_results.no_matches = true;
+        } else {
+            let origin = self.find_viewport_end();
+            self.search_up();
+            if self.search_results.active.is_none() {
+                // Scrolling can reflow an offscreen line, so its match may no longer be visible.
+                self.restore_find_viewport(origin);
+            }
+            self.search_results.no_matches = self.search_results.active.is_none();
+        }
+        self.is_scrolled = true;
+    }
+
+    /// Check the buffer a logical line at a time without moving or reflowing it.
+    fn find_matches_offscreen(&self) -> bool {
+        let Some(regex) = &self.search_results.regex else {
+            return false;
+        };
+        let mut rows = self
+            .lines_above
+            .iter()
+            .chain(&self.viewport)
+            .chain(&self.lines_below)
+            .peekable();
+        let mut text = String::new();
+        while let Some(first) = rows.next() {
+            text.clear();
+            for cell in &first.columns {
+                cell.push_text_to(&mut text);
+            }
+            while let Some(row) = rows.next_if(|row| !row.is_canonical) {
+                for cell in &row.columns {
+                    cell.push_text_to(&mut text);
+                }
+            }
+            if regex
+                .find_iter(&text)
+                .any(|m| self.search_results.accepts_match(&text, m.start(), m.end()))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn restore_find_viewport(&mut self, origin: u64) {
@@ -496,7 +560,8 @@ impl Grid {
         if self.search_results.selections.is_empty() {
             self.search_down();
         }
-        // We still don't want to pre-select anything at this stage
+        self.search_results.no_matches = self.search_results.selections.is_empty();
+        // Look chooses an active match at the selected text when possible.
         self.search_results.active = None;
         self.is_scrolled = true;
     }
@@ -663,6 +728,7 @@ impl Grid {
 
     pub fn toggle_search_case_sensitivity(&mut self) {
         self.search_results.case_insensitive = !self.search_results.case_insensitive;
+        self.search_results.no_matches = false;
         if self.search_results.is_find() {
             self.search_results.compile_find();
         }
@@ -680,6 +746,7 @@ impl Grid {
 
     pub fn toggle_search_whole_words(&mut self) {
         self.search_results.whole_word_only = !self.search_results.whole_word_only;
+        self.search_results.no_matches = false;
         for line in self.search_results.selections.drain(..) {
             repaint_search_match(&mut self.output_buffer, &line, self.height);
         }
@@ -690,7 +757,7 @@ impl Grid {
     }
 
     fn search_scrollbuffer(&mut self, dir: SearchDirection) {
-        if self.search_results.is_find() && self.search_results.regex.is_none() {
+        if self.search_results.feedback().is_some() || self.search_results.needle.is_empty() {
             return;
         }
         let first_sel = self.search_results.selections.first();
@@ -744,11 +811,14 @@ impl Grid {
         }
     }
 
-    fn search_reached_opposite_end(&mut self, dir: SearchDirection) -> bool {
-        match dir {
-            SearchDirection::Up => self.lines_above.is_empty(),
-            SearchDirection::Down => self.lines_below.is_empty(),
-        }
+    /// Return whether a one-row scroll found a match, or None if the viewport did not move.
+    fn scroll_search_step(&mut self, dir: SearchDirection) -> Option<bool> {
+        let before = self.lines_below.len();
+        let found = match dir {
+            SearchDirection::Up => self.scroll_up_one_line(),
+            SearchDirection::Down => self.scroll_down_one_line(),
+        };
+        (self.lines_below.len() != before).then_some(found)
     }
 
     fn search_viewport_move(&mut self, dir: SearchDirection) -> bool {
@@ -758,12 +828,12 @@ impl Grid {
 
         // We might loose the current selection, if we can't find anything
         let current_active_selection = self.search_results.active;
-        while !found_something && !self.search_reached_opposite_end(dir) {
-            rows += 1;
-            found_something = match dir {
-                SearchDirection::Up => self.scroll_up_one_line(),
-                SearchDirection::Down => self.scroll_down_one_line(),
+        while !found_something {
+            let Some(found) = self.scroll_search_step(dir) else {
+                break;
             };
+            found_something = found;
+            rows += 1;
         }
 
         if found_something {
@@ -806,9 +876,15 @@ impl Grid {
     fn search_viewport_wrap(&mut self, dir: SearchDirection) {
         // We might loose the current selection, if we can't find anything
         let current_active_selection = self.search_results.active;
-        // UP
-        // Go to the opposite end (bottom when searching up and top when searching down)
-        let mut rows = self.move_viewport_to_opposite_end(dir);
+        // Go to the opposite end (bottom when searching up and top when searching down).
+        let opposite = match dir {
+            SearchDirection::Up => SearchDirection::Down,
+            SearchDirection::Down => SearchDirection::Up,
+        };
+        let mut rows = 0;
+        while self.scroll_search_step(opposite).is_some() {
+            rows += 1;
+        }
 
         // We are at the bottom or top. Maybe we found already something there
         // If not, scroll back again, until we find something
@@ -817,15 +893,13 @@ impl Grid {
             SearchDirection::Down => self.search_results.selections.first().is_some(),
         };
 
-        // We didn't find anything at the opposing end of the scrollbuffer, so we scroll back until we find something
-        if !found_something {
-            while rows >= 0 && !found_something {
-                rows -= 1;
-                found_something = match dir {
-                    SearchDirection::Up => self.scroll_up_one_line(),
-                    SearchDirection::Down => self.scroll_down_one_line(),
-                };
-            }
+        // Only scan as far as the original viewport. The rest was already searched.
+        while rows > 0 && !found_something {
+            let Some(found) = self.scroll_search_step(dir) else {
+                break;
+            };
+            found_something = found;
+            rows -= 1;
         }
         if found_something {
             self.search_results.active = match dir {
@@ -845,26 +919,5 @@ impl Grid {
             // We didn't find anything, so we reset the old active selection
             self.search_results.active = current_active_selection;
         }
-    }
-
-    fn move_viewport_to_opposite_end(&mut self, dir: SearchDirection) -> isize {
-        let mut rows = 0;
-        match dir {
-            SearchDirection::Up => {
-                // Go to the bottom
-                while !self.lines_below.is_empty() {
-                    rows += 1;
-                    self.scroll_down_one_line();
-                }
-            },
-            SearchDirection::Down => {
-                // Go to the top
-                while !self.lines_above.is_empty() {
-                    rows += 1;
-                    self.scroll_up_one_line();
-                }
-            },
-        }
-        rows
     }
 }

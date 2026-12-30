@@ -522,14 +522,13 @@ fn find_edits_restart_at_the_original_scrolled_viewport_and_cycle_backward() {
         let start = pane.grid.find_viewport_end() - pane.grid.viewport.len() as u64;
         start.saturating_add_signed(selection.start.line() as i64)
     };
-    for expected in [20, 10, 0, 30] {
+    assert_eq!(active_line(&pane), 20);
+    for expected in [10, 0, 30] {
         pane.search_up();
         assert_eq!(active_line(&pane), expected);
     }
     pane.update_search_term("$");
     assert_eq!(pane.grid.find_viewport_end(), origin);
-    assert_eq!(pane.grid.search_results.active, None);
-    pane.search_up();
     assert_eq!(active_line(&pane), 20);
 }
 
@@ -542,9 +541,38 @@ fn find_origin_does_not_move_with_new_live_output() {
     pane.handle_pty_bytes(new_output.into_bytes());
     assert!(pane.grid.find_viewport_end() > origin);
     pane.update_search_term(r"^hit [0-9]");
-    pane.search_up();
+    assert!(pane.grid.search_results.active.is_some());
     assert!(pane.grid.dump_screen(false).contains("hit 1"));
     assert!(!pane.grid.dump_screen(false).contains("hit 2"));
+}
+
+#[test]
+fn missing_find_pattern_keeps_the_viewport_and_disables_navigation() {
+    let content = format!("needle\r\n{}", "filler\r\n".repeat(40));
+    let mut pane = create_pane_with_content(&content, 40);
+    pane.grid.scroll_up_one_line();
+    let origin = pane.grid.find_viewport_end();
+    pane.start_find();
+    pane.update_search_term("needle");
+    assert!(pane.grid.search_results.active.is_some());
+    assert!(pane.grid.find_viewport_end() < origin);
+
+    pane.update_search_term(" not there");
+    assert_eq!(pane.grid.search_results.feedback(), Some("no matches"));
+    assert!(found_ranges(&pane).is_empty());
+    for _ in 0..3 {
+        pane.search_up();
+        pane.search_down();
+        assert_eq!(pane.grid.find_viewport_end(), origin);
+        assert_eq!(pane.grid.search_results.active, None);
+    }
+
+    for _ in 0.." not there".len() {
+        pane.update_search_term("\u{7f}");
+    }
+    assert_eq!(pane.grid.search_results.feedback(), None);
+    assert!(pane.grid.search_results.active.is_some());
+    assert!(pane.grid.dump_screen(false).contains("needle"));
 }
 
 #[test]
@@ -558,6 +586,7 @@ fn incomplete_find_clears_highlights_and_look_remains_literal() {
     );
     pane.search_up();
     pane.update_search_term("[");
+    assert_eq!(pane.grid.search_results.feedback(), Some("invalid regex"));
     assert!(found_ranges(&pane).is_empty());
     pane.search_up();
     assert_eq!(pane.grid.search_results.active, None);

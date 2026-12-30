@@ -3028,6 +3028,47 @@ fn mouse_clicks_and_drags_do_not_change_pane_groups() {
 }
 
 #[test]
+fn moving_focus_ends_find_in_the_original_pane() {
+    for use_mouse in [true, false] {
+        let mut screen = create_named_acme_tab_bar_screen(Size { cols: 120, rows: 24 }, &["tab"]);
+        let client_id = 1;
+        let source = PaneId::Terminal(1);
+        let target = PaneId::Terminal(2);
+        {
+            let tab = screen.get_active_tab_mut(client_id).unwrap();
+            tab.horizontal_split(target, None, client_id, None, None).unwrap();
+            tab.move_focus_up(client_id).unwrap();
+            tab.handle_pty_bytes(1, b"needle\r\n".to_vec()).unwrap();
+        }
+        assert_eq!(screen.get_active_pane_id(&client_id), Some(source));
+        screen.change_mode(InputMode::EnterSearch, Some(InputMode::Normal), client_id).unwrap();
+        let target_content = {
+            let tab = screen.get_active_tab_mut(client_id).unwrap();
+            tab.update_search_term(b"needle".to_vec(), client_id).unwrap();
+            assert!(tab.get_pane_with_id(source).unwrap().is_scrolled());
+            let pane = tab.get_pane_with_id(target).unwrap();
+            Position::new((pane.get_content_y() + 1) as i32, (pane.get_content_x() + 2) as u16)
+        };
+        assert!(screen.focused_pane_owns_search(client_id));
+
+        if use_mouse {
+            screen.handle_mouse_event(MouseEvent::new_left_press_event(target_content), client_id);
+        } else {
+            screen.get_active_tab_mut(client_id).unwrap().move_focus_down(client_id).unwrap();
+            screen.render(None).unwrap();
+        }
+
+        assert_eq!(screen.get_active_pane_id(&client_id), Some(target));
+        assert_eq!(screen.current_mode_for_client(client_id).0, InputMode::Normal);
+        assert!(!screen.search_panes.contains_key(&client_id));
+        let tab = screen.get_active_tab(client_id).unwrap();
+        assert_eq!(tab.get_client_input_mode(client_id), Some(InputMode::Normal));
+        assert!(!tab.get_pane_with_id(source).unwrap().is_scrolled());
+        assert!(!tab.get_pane_with_id(target).unwrap().is_scrolled());
+    }
+}
+
+#[test]
 fn mouse_focus_clears_bell_on_focused_pane() {
     let size = Size {
         cols: 121,
