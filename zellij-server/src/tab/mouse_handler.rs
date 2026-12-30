@@ -504,6 +504,7 @@ pub(super) enum AcmeContextMenuAction {
     Put,
     Send,
     Look,
+    Find,
     GoToDefinition,
     Reset,
     Cancel,
@@ -536,16 +537,16 @@ const ACME_HOVER_HELP_DELAY_MS: u128 = 1400;
 const ACME_CONTEXT_MENU_LABEL_WIDTH: usize = 10;
 const ACME_CONTEXT_MENU_CONTENT_WIDTH: usize = ACME_CONTEXT_MENU_LABEL_WIDTH + 2;
 const ACME_CONTEXT_MENU_WIDTH: usize = ACME_CONTEXT_MENU_CONTENT_WIDTH + 2;
-const ACME_CONTEXT_MENU_ITEM_COUNT: usize = 6;
-const ACME_CONTEXT_MENU_HEIGHT: usize = ACME_CONTEXT_MENU_ITEM_COUNT + 2;
-const ACME_CONTEXT_MENU_ITEMS: [(AcmeContextMenuAction, &str); ACME_CONTEXT_MENU_ITEM_COUNT] = [
+const ACME_CONTEXT_MENU_ITEMS: &[(AcmeContextMenuAction, &str)] = &[
     (AcmeContextMenuAction::Put, "put"),
     (AcmeContextMenuAction::Send, "send"),
     (AcmeContextMenuAction::Look, "look"),
+    (AcmeContextMenuAction::Find, "find"),
     (AcmeContextMenuAction::GoToDefinition, "definition"),
     (AcmeContextMenuAction::Reset, "reset"),
     (AcmeContextMenuAction::Cancel, "cancel"),
 ];
+const ACME_CONTEXT_MENU_HEIGHT: usize = ACME_CONTEXT_MENU_ITEMS.len() + 2;
 
 impl AcmeContextMenuState {
     fn new(pane_id: PaneId, anchor_position: Position, display_size: Size) -> Self {
@@ -1874,8 +1875,16 @@ impl MouseHandler {
                                 client_id,
                             );
                         }
-                        Self::switch_client_to_search_mode(tab, client_id)?;
+                        Self::switch_client_to_search_mode(tab, client_id, InputMode::Search)?;
                     }
+                }
+            },
+            AcmeContextMenuAction::Find => {
+                // The menu can overlap another pane. Find belongs to the pane that opened it.
+                tab.focus_pane_with_id(menu.pane_id, false, false, client_id)?;
+                if tab.get_active_pane_id(client_id) == Some(menu.pane_id) {
+                    tab.clear_search(client_id);
+                    Self::switch_client_to_search_mode(tab, client_id, InputMode::EnterSearch)?;
                 }
             },
             AcmeContextMenuAction::GoToDefinition => {
@@ -1902,7 +1911,13 @@ impl MouseHandler {
         Ok(())
     }
 
-    fn switch_client_to_search_mode(tab: &mut Tab, client_id: ClientId) -> Result<()> {
+    /// Update the tab immediately so the title and mouse handling use the new mode before the
+    /// server propagates it to the client.
+    fn switch_client_to_search_mode(
+        tab: &mut Tab,
+        client_id: ClientId,
+        input_mode: InputMode,
+    ) -> Result<()> {
         let default_mode = Self::default_client_input_mode(tab);
         let mut mode_info = tab
             .mode_info
@@ -1910,18 +1925,14 @@ impl MouseHandler {
             .get(&client_id)
             .cloned()
             .unwrap_or_else(|| tab.default_mode_info.clone());
-        mode_info.mode = InputMode::Search;
+        mode_info.mode = input_mode;
         mode_info.base_mode = Some(default_mode);
         tab.change_mode_info(mode_info, client_id);
         tab.mark_active_pane_for_rerender(client_id);
         tab.update_input_modes()?;
         tab.senders
-            .send_to_server(ServerInstruction::ChangeMode(
-                client_id,
-                InputMode::Search,
-                None,
-            ))
-            .context("failed to switch to search mode from context-menu look")
+            .send_to_server(ServerInstruction::ChangeMode(client_id, input_mode, None))
+            .context("failed to switch to search mode from the Acme pane menu")
     }
 
     fn switch_client_to_base_mode(tab: &mut Tab, client_id: ClientId) -> Result<()> {
@@ -2354,7 +2365,10 @@ impl MouseHandler {
                 if let Some(action) = action {
                     Self::execute_acme_context_menu_action(tab, menu, action, position, client_id)
                         .with_context(err_context)?;
-                    if action == AcmeContextMenuAction::Look {
+                    if matches!(
+                        action,
+                        AcmeContextMenuAction::Look | AcmeContextMenuAction::Find
+                    ) {
                         mouse_effect = MouseEffect::state_changed().suppress_scroll_mode_sync();
                     }
                 }
@@ -3446,7 +3460,7 @@ impl MouseHandler {
         if !ctx.acme_ui || details.on_frame || !matches!(pane_id, PaneId::Terminal(_)) {
             return None;
         }
-        if ctx.input_mode == InputMode::Search {
+        if matches!(ctx.input_mode, InputMode::EnterSearch | InputMode::Search) {
             if event.left {
                 return Some(MouseAction::SearchDown);
             }
@@ -4797,7 +4811,6 @@ mod tests {
     fn search_mode_mouse_buttons_navigate_matches_on_terminal_content() {
         let mut context = mouse_event_context(false);
         context.acme_ui = true;
-        context.input_mode = InputMode::Search;
         context.clicked_pane = Some(ClickedPaneDetails {
             on_stack_titles: false,
             is_unselectable_plugin: false,
@@ -4812,30 +4825,28 @@ mod tests {
         });
         let position = Position::new(1, 1);
 
-        assert_eq!(
-            MouseHandler::determine_mouse_action(
-                &MouseEvent::new_left_press_event(position),
-                &context,
-            )
-            .unwrap(),
-            MouseAction::SearchDown
-        );
-        assert_eq!(
-            MouseHandler::determine_mouse_action(
-                &MouseEvent::new_right_press_event(position),
-                &context,
-            )
-            .unwrap(),
-            MouseAction::SearchUp
-        );
-        assert_eq!(
-            MouseHandler::determine_mouse_action(
-                &MouseEvent::new_middle_press_event(position),
-                &context,
-            )
-            .unwrap(),
-            MouseAction::CancelSearch
-        );
+        for mode in [InputMode::EnterSearch, InputMode::Search] {
+            context.input_mode = mode;
+            for (event, action) in [
+                (
+                    MouseEvent::new_left_press_event(position),
+                    MouseAction::SearchDown,
+                ),
+                (
+                    MouseEvent::new_right_press_event(position),
+                    MouseAction::SearchUp,
+                ),
+                (
+                    MouseEvent::new_middle_press_event(position),
+                    MouseAction::CancelSearch,
+                ),
+            ] {
+                assert_eq!(
+                    MouseHandler::determine_mouse_action(&event, &context).unwrap(),
+                    action
+                );
+            }
+        }
     }
 
     #[test]
@@ -4967,6 +4978,10 @@ mod tests {
         assert_eq!(menu.selected_action, Some(AcmeContextMenuAction::Look));
 
         menu.update_for_mouse_position(Position::new(5, 3), Size { cols: 80, rows: 24 });
+        assert_eq!(menu.selected_action, Some(AcmeContextMenuAction::Find));
+        assert_eq!(menu.drag_offset, None);
+
+        menu.update_for_mouse_position(Position::new(6, 3), Size { cols: 80, rows: 24 });
         assert_eq!((menu.x, menu.y), original_position);
         assert_eq!(
             menu.selected_action,
@@ -4974,12 +4989,12 @@ mod tests {
         );
         assert_eq!(menu.drag_offset, None);
 
-        menu.update_for_mouse_position(Position::new(6, 3), Size { cols: 80, rows: 24 });
+        menu.update_for_mouse_position(Position::new(7, 3), Size { cols: 80, rows: 24 });
         assert_eq!((menu.x, menu.y), original_position);
         assert_eq!(menu.selected_action, Some(AcmeContextMenuAction::Reset));
         assert_eq!(menu.drag_offset, None);
 
-        menu.update_for_mouse_position(Position::new(7, 3), Size { cols: 80, rows: 24 });
+        menu.update_for_mouse_position(Position::new(8, 3), Size { cols: 80, rows: 24 });
         assert_eq!((menu.x, menu.y), original_position);
         assert_eq!(menu.selected_action, Some(AcmeContextMenuAction::Cancel));
         assert_eq!(menu.drag_offset, None);
@@ -4994,7 +5009,7 @@ mod tests {
         );
         let original_position = (menu.x, menu.y);
 
-        menu.update_for_mouse_position(Position::new(5, 3), Size { cols: 80, rows: 24 });
+        menu.update_for_mouse_position(Position::new(6, 3), Size { cols: 80, rows: 24 });
         assert_eq!(
             menu.selected_action,
             Some(AcmeContextMenuAction::GoToDefinition)
@@ -5008,38 +5023,43 @@ mod tests {
     }
 
     #[test]
-    fn context_menu_reset_requires_release_on_its_row() {
-        let mut menu = AcmeContextMenuState::new(
-            PaneId::Terminal(1),
-            Position::new(1, 1),
-            Size { cols: 80, rows: 24 },
-        );
-        let original_position = (menu.x, menu.y);
-        menu.update_for_mouse_position(Position::new(6, 3), Size { cols: 80, rows: 24 });
-        assert_eq!(menu.drag_offset, None);
-        assert_eq!(
-            menu.action_for_release(Position::new(6, 3)),
-            Some(AcmeContextMenuAction::Reset)
-        );
-        assert_eq!(menu.action_for_release(Position::new(10, 20)), None);
-        menu.update_for_mouse_position(Position::new(10, 20), Size { cols: 80, rows: 24 });
-        assert_eq!((menu.x, menu.y), original_position);
-        assert_eq!(menu.selected_action, None);
+    fn context_menu_find_and_reset_require_release_on_their_row() {
+        let size = Size { cols: 80, rows: 24 };
+        for (row, action) in [
+            (5, AcmeContextMenuAction::Find),
+            (7, AcmeContextMenuAction::Reset),
+        ] {
+            let mut menu =
+                AcmeContextMenuState::new(PaneId::Terminal(1), Position::new(1, 1), size);
+            let original_position = (menu.x, menu.y);
+            let item = Position::new(row, 3);
+            let outside = Position::new(10, 20);
+            menu.update_for_mouse_position(item, size);
+            assert_eq!(menu.drag_offset, None);
+            assert_eq!(menu.action_for_release(item), Some(action));
+            assert_eq!(menu.action_for_release(outside), None);
+            menu.update_for_mouse_position(outside, size);
+            assert_eq!((menu.x, menu.y), original_position);
+            assert_eq!(menu.selected_action, None);
+        }
     }
 
     #[test]
-    fn context_menu_moves_after_selected_item_leaves_box() {
-        let mut menu = AcmeContextMenuState::new(
-            PaneId::Terminal(1),
-            Position::new(1, 1),
-            Size { cols: 80, rows: 24 },
-        );
-        menu.update_for_mouse_position(Position::new(3, 3), Size { cols: 80, rows: 24 });
+    fn context_menu_moves_with_send_or_look_after_leaving_the_box() {
+        let size = Size { cols: 80, rows: 24 };
+        for (row, action) in [
+            (3, AcmeContextMenuAction::Send),
+            (4, AcmeContextMenuAction::Look),
+        ] {
+            let mut menu =
+                AcmeContextMenuState::new(PaneId::Terminal(1), Position::new(1, 1), size);
+            let drop = Position::new(10, 20);
+            menu.update_for_mouse_position(Position::new(row, 3), size);
+            menu.update_for_mouse_position(drop, size);
 
-        menu.update_for_mouse_position(Position::new(10, 20), Size { cols: 80, rows: 24 });
-
-        assert_eq!((menu.x, menu.y), (19, 8));
-        assert_eq!(menu.selected_action, Some(AcmeContextMenuAction::Send));
+            assert_eq!((menu.x, menu.y), (19, 11 - row as usize));
+            assert_eq!(menu.action_for_release(drop), Some(action));
+        }
     }
 
     #[test]

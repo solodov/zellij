@@ -636,20 +636,16 @@ impl Pane for TerminalPane {
         let err_context = || format!("failed to render frame for client {client_id}");
         frame_params.omit_title = frame_params.omit_title
             && !(input_mode == InputMode::RenamePane && frame_params.is_main_client);
-        // TODO: remove the cursor stuff from here
+        let find_query = (input_mode == InputMode::EnterSearch
+            && frame_params.is_main_client
+            && !frame_params.blank_title)
+            .then_some(self.search_term.as_str());
         let normal_title = if self.pane_name.is_empty()
             && input_mode == InputMode::RenamePane
             && frame_params.is_main_client
         {
             String::from("Enter name...")
-        } else if input_mode == InputMode::EnterSearch
-            && frame_params.is_main_client
-            && self.search_term.is_empty()
-        {
-            String::from("look...")
-        } else if (input_mode == InputMode::EnterSearch || input_mode == InputMode::Search)
-            && !self.search_term.is_empty()
-        {
+        } else if input_mode == InputMode::Search && !self.search_term.is_empty() {
             let mut modifier_text = String::new();
             if self.grid.search_results.has_modifiers_set() {
                 let mut modifiers = Vec::new();
@@ -705,7 +701,8 @@ impl Pane for TerminalPane {
             frame_params,
         )
         .is_pinned(is_pinned)
-        .with_attention(self.has_attention);
+        .with_attention(self.has_attention)
+        .with_find_query(find_query);
         if !frame_params_blank_title {
             frame.set_attention_marker(self.frame_attention_marker());
         }

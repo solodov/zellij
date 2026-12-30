@@ -93,7 +93,7 @@ pub(crate) fn render_acme_title_line_for_pane(
     width: usize,
     is_main_client: bool,
     highlight_title_for_mode: bool,
-    _mouse_is_hovering_over_pane: bool,
+    find_query: Option<&str>,
     title_status: PaneTitleStatus,
     status_trailing_spaces: usize,
 ) -> Vec<TerminalCharacter> {
@@ -145,15 +145,17 @@ pub(crate) fn render_acme_title_line_for_pane(
         title_width,
     );
     append_character(&mut line, &mut used_width, ' ', &title_style, title_width);
-    for character in title.chars() {
-        if !append_character(
-            &mut line,
-            &mut used_width,
-            character,
-            &title_style,
-            title_width,
-        ) {
+    let prompt = find_query.map(|query| find_prompt(query, title_width - used_width));
+    for (cluster, width) in graphemes::clusters(prompt.as_deref().unwrap_or(title)) {
+        if used_width + width > title_width {
             break;
+        }
+        if width > 0 {
+            if let Some(cell) = TerminalCharacter::from_cluster(cluster, width, title_style.clone())
+            {
+                line.push(cell);
+                used_width += width;
+            }
         }
     }
     append_character(&mut line, &mut used_width, ' ', &title_style, title_width);
@@ -184,6 +186,22 @@ pub(crate) fn render_acme_title_line_for_pane(
         }
     }
     line
+}
+
+/// Keep the end of the query and its caret in view when the pane title is too narrow.
+fn find_prompt(query: &str, width: usize) -> String {
+    const LABEL: &str = "find: ";
+    const CARET: &str = "▏";
+    let Some(query_width) = width.checked_sub(1) else {
+        return String::new();
+    };
+    let label = if query_width >= LABEL.len() {
+        LABEL
+    } else {
+        ""
+    };
+    let text = graphemes::truncate_start(query, query_width - label.len(), "…");
+    format!("{label}{text}{CARET}")
 }
 
 fn acme_title_style(is_main_client: bool, highlight_title_for_mode: bool) -> RcCharacterStyles {
@@ -382,6 +400,7 @@ pub struct PaneFrame {
     acme_title: bool,
     title_mode_highlight: bool,
     title_status: PaneTitleStatus,
+    find_query: Option<String>,
     is_pinned: bool,
     is_floating: bool,
     content_offset: Offset,
@@ -437,6 +456,7 @@ impl PaneFrame {
             acme_title: frame_params.acme_title,
             title_mode_highlight: frame_params.title_mode_highlight,
             title_status: frame_params.title_status,
+            find_query: None,
             is_pinned: false,
             is_floating: frame_params.pane_is_floating,
             content_offset: frame_params.content_offset,
@@ -468,6 +488,11 @@ impl PaneFrame {
     /// Highlight only the title while an application notification is unacknowledged.
     pub fn with_attention(mut self, has_attention: bool) -> Self {
         self.has_attention = has_attention;
+        self
+    }
+    /// Replace the pane title with an editable query. An empty query still shows the prompt.
+    pub fn with_find_query(mut self, query: Option<&str>) -> Self {
+        self.find_query = query.map(str::to_owned);
         self
     }
     pub fn add_exit_status(&mut self, exit_status: Option<i32>) {
@@ -837,6 +862,10 @@ impl PaneFrame {
         }
     }
     fn render_title_left_side(&self, max_length: usize) -> Option<(Vec<TerminalCharacter>, usize)> {
+        if let Some(query) = &self.find_query {
+            let prompt = find_prompt(query, max_length.saturating_sub(2));
+            return (!prompt.is_empty()).then(|| self.plain_title_part(&prompt));
+        }
         let Some(marker) = self.attention_marker.as_ref() else {
             return self.render_text_left_side(&self.title, max_length);
         };
@@ -1304,7 +1333,7 @@ impl PaneFrame {
             self.geom.cols,
             self.is_main_client,
             self.title_is_highlighted_for_scroll(),
-            self.mouse_is_hovering_over_pane,
+            self.find_query.as_deref(),
             self.title_status,
             self.title_status_trailing_spaces(),
         )
@@ -1340,7 +1369,7 @@ impl PaneFrame {
     }
     fn bracketed_pane_title(&self, max_length: usize) -> Option<(Vec<TerminalCharacter>, usize)> {
         let title_padding = 2;
-        if self.title.is_empty() || max_length <= title_padding {
+        if (self.title.is_empty() && self.find_query.is_none()) || max_length <= title_padding {
             return None;
         }
         let exit_part = self
@@ -1365,7 +1394,10 @@ impl PaneFrame {
         });
         let marker_length = marker_part.as_ref().map(|(_, length)| *length).unwrap_or(0);
         let content_max_length = content_max_length.saturating_sub(marker_length);
-        let content = graphemes::truncate_end(&self.title, content_max_length, "…").into_owned();
+        let content = match &self.find_query {
+            Some(query) => find_prompt(query, content_max_length),
+            None => graphemes::truncate_end(&self.title, content_max_length, "…").into_owned(),
+        };
         let (mut part, mut length) = self.plain_title_part(&content);
         if let Some((mut marker, marker_length)) = marker_part {
             part.append(&mut marker);
@@ -2329,8 +2361,13 @@ mod tests {
         let normal = frame.render_stack_list_entry(&entry);
         frame.has_attention = true;
         let highlighted = frame.render_stack_list_entry(&entry);
-        assert_eq!(characters_to_string(&normal), characters_to_string(&highlighted));
-        assert!(highlighted.iter().all(|c| c.styles.background == Some(ATTENTION_BACKGROUND)));
+        assert_eq!(
+            characters_to_string(&normal),
+            characters_to_string(&highlighted)
+        );
+        assert!(highlighted
+            .iter()
+            .all(|c| c.styles.background == Some(ATTENTION_BACKGROUND)));
     }
 
     #[test]
@@ -2366,6 +2403,18 @@ mod tests {
             title_line[15].styles.underline,
             Some(AnsiCode::Underline(None))
         );
+    }
+
+    #[test]
+    fn acme_find_prompt_keeps_query_end_and_caret_visible_beside_wrap_indicator() {
+        let mut frame = pane_frame_with(false, false, 20).with_find_query(Some("long query界"));
+        frame.should_draw_pane_frames = false;
+        frame.acme_title = true;
+        frame.title_status.display_wrap_enabled = Some(true);
+
+        let text = characters_to_string(&frame.render_one_line_title().unwrap());
+        assert_eq!(text, " ■ find: …ery界▏↩   ");
+        assert_eq!(graphemes::display_width(&text), 20);
     }
 
     #[test]

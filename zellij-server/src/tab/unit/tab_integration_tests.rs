@@ -1565,6 +1565,80 @@ fn finished_synchronized_output_needs_no_timeout() {
 }
 
 #[test]
+fn acme_find_searches_the_menu_source_and_navigates_while_editing() {
+    let size = Size {
+        cols: 120,
+        rows: 20,
+    };
+    let client_id = 1;
+    let mut tab = create_new_tab(size, ModeInfo::default());
+    tab.set_pane_frames(PaneFrameStyle::Titles);
+    let source = PaneId::Terminal(1);
+    let neighbor = PaneId::Terminal(2);
+    tab.vertical_split(neighbor, None, client_id, None, None)
+        .unwrap();
+    let lines = format!("needle old\r\n{}needle new\r\n", "filler\r\n".repeat(30));
+    tab.handle_pty_bytes(1, lines.into_bytes()).unwrap();
+    assert_eq!(tab.get_active_pane_id(client_id), Some(neighbor));
+
+    let neighbor_x = tab.get_pane_with_id(neighbor).unwrap().get_content_x() as u16;
+    let anchor = Position::new(3, neighbor_x - 5);
+    let release = Position::new(7, neighbor_x + 1);
+    assert_eq!(tab.get_pane_id_at(&anchor, false).unwrap(), Some(source));
+    assert_eq!(tab.get_pane_id_at(&release, false).unwrap(), Some(neighbor));
+    tab.handle_mouse_event(&MouseEvent::new_right_press_event(anchor), client_id)
+        .unwrap();
+    tab.handle_mouse_event(&MouseEvent::new_right_release_event(release), client_id)
+        .unwrap();
+    assert_eq!(tab.get_active_pane_id(client_id), Some(source));
+    assert_eq!(
+        tab.get_client_input_mode(client_id),
+        Some(InputMode::EnterSearch)
+    );
+
+    let render = |tab: &mut Tab| {
+        let mut output = Output::default();
+        tab.render(&mut output, None).unwrap();
+        take_snapshot(
+            output.serialize().unwrap()[&client_id].ansi(),
+            size.rows,
+            size.cols,
+            Palette::default(),
+        )
+    };
+    assert!(render(&mut tab).contains("find: ▏"));
+    tab.update_search_term(b"needle".to_vec(), client_id)
+        .unwrap();
+    assert!(render(&mut tab).contains("find: needle▏"));
+
+    let click = Position::new(3, 5);
+    left_click(&mut tab, click, client_id);
+    tab.handle_mouse_event(&MouseEvent::new_right_press_event(click), client_id)
+        .unwrap();
+    tab.handle_mouse_event(&MouseEvent::new_right_release_event(click), client_id)
+        .unwrap();
+    let scroll_position = |tab: &Tab| tab.get_pane_with_id(source).unwrap().scroll_position().0;
+    let older_match = scroll_position(&tab);
+    assert!(older_match > 0);
+    left_click(&mut tab, click, client_id);
+    assert!(scroll_position(&tab) < older_match);
+    assert_eq!(
+        tab.get_client_input_mode(client_id),
+        Some(InputMode::EnterSearch)
+    );
+
+    tab.update_search_term(b" new".to_vec(), client_id).unwrap();
+    assert!(render(&mut tab).contains("find: needle new▏"));
+    tab.handle_mouse_event(&MouseEvent::new_middle_press_event(click), client_id)
+        .unwrap();
+    assert!(!matches!(
+        tab.get_client_input_mode(client_id),
+        Some(InputMode::EnterSearch | InputMode::Search)
+    ));
+    assert!(!render(&mut tab).contains("find:"));
+}
+
+#[test]
 fn context_menu_reset_recovers_only_the_clicked_pane_even_if_pty_reset_fails() {
     for fail_terminal_reset in [false, true] {
         let mut tab = create_new_tab(Size { cols: 121, rows: 20 }, ModeInfo::default());
@@ -1583,7 +1657,7 @@ fn context_menu_reset_recovers_only_the_clicked_pane_even_if_pty_reset_fails() {
         assert_eq!(tab.get_active_pane_id(1), Some(PaneId::Terminal(2)));
         tab.handle_mouse_event(&MouseEvent::new_right_press_event(Position::new(3, 1)), 1).unwrap();
         assert!(tab.acme_context_menus.contains_key(&1));
-        tab.handle_mouse_event(&MouseEvent::new_right_release_event(Position::new(8, 3)), 1).unwrap();
+        tab.handle_mouse_event(&MouseEvent::new_right_release_event(Position::new(9, 3)), 1).unwrap();
         assert!(tab.acme_context_menus.is_empty());
         assert_eq!(*resets.lock().unwrap(), vec![1]);
         assert!(stdin.lock().unwrap().is_empty());
