@@ -90,6 +90,7 @@ const ACME_INACTIVE_TITLE_BUTTON: char = '□';
 const ACME_WRAP_ENABLED_INDICATOR: char = '↩';
 const ACME_WRAP_DISABLED_INDICATOR: char = '→';
 const FIND_LABEL_FOREGROUND: AnsiCode = AnsiCode::RgbCode((0x75, 0x61, 0x89));
+pub(crate) const TITLE_EDIT_CARET: &str = "▏";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PaneTitleMode {
@@ -213,7 +214,7 @@ pub(crate) fn render_acme_title_line_for_pane(
 }
 
 /// Append styled whole graphemes that fit in the available columns, returning the width used.
-fn append_title_text(
+pub(crate) fn append_title_text(
     line: &mut Vec<TerminalCharacter>,
     text: &str,
     style: &RcCharacterStyles,
@@ -243,7 +244,6 @@ fn append_find_prompt(
     width: usize,
 ) -> usize {
     const LABEL: &str = "find: ";
-    const CARET: &str = "▏";
     let Some(query_width) = width.checked_sub(1) else {
         return 0;
     };
@@ -274,7 +274,7 @@ fn append_find_prompt(
     });
     let mut used = append_title_text(line, label, &label_style, width);
     used += append_title_text(line, &text, query_style, width - used);
-    used += append_title_text(line, CARET, query_style, width - used);
+    used += append_title_text(line, TITLE_EDIT_CARET, query_style, width - used);
     used + append_title_text(line, &suffix, &label_style, width - used)
 }
 

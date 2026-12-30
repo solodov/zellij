@@ -18501,6 +18501,34 @@ fn osc99_response_to_an_unidentified_notification_uses_the_protocol_default() {
 }
 
 #[test]
+fn acme_tab_rename_hides_then_restores_the_shell_cursor() {
+    let size = Size { cols: 80, rows: 24 };
+    let client_id = 1;
+    let mut tab = create_new_tab(size, ModeInfo::default());
+    tab.set_pane_frames(PaneFrameStyle::Titles);
+    tab.handle_pty_bytes(1, b"prompt".to_vec()).unwrap();
+    for mode in [InputMode::Normal, InputMode::RenameTab, InputMode::Normal] {
+        tab.change_mode_info(
+            ModeInfo {
+                mode,
+                ..Default::default()
+            },
+            client_id,
+        );
+        let mut output = Output::default();
+        tab.render(&mut output, None).unwrap();
+        let frames = output.serialize().unwrap();
+        let (_snapshot, cursor) = take_snapshot_and_cursor_position(
+            frames[&client_id].ansi(),
+            size.rows,
+            size.cols,
+            Palette::default(),
+        );
+        assert_eq!(cursor.is_none(), mode == InputMode::RenameTab, "{mode:?}");
+    }
+}
+
+#[test]
 fn acme_hover_help_keeps_terminal_cursor_visible() {
     let size = Size { cols: 80, rows: 24 };
     let client_id = 1;

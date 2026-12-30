@@ -39,7 +39,7 @@ use std::rc::Rc;
 use std::str;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 use crate::diagnostics::{self, DiagnosticsReplyTo};
 use crate::route::NotificationEnd;
@@ -104,7 +104,9 @@ use crate::panes::nested_session_modal::GuestModalShortcuts;
 use crate::panes::terminal_character::{AnsiCode, RcCharacterStyles, TerminalCharacter};
 use crate::panes::terminal_pane::{BRACKETED_PASTE_BEGIN, BRACKETED_PASTE_END};
 use crate::session_layout_metadata::{PaneLayoutMetadata, SessionLayoutMetadata};
-use crate::ui::pane_boundaries_frame::apply_attention_colors;
+use crate::ui::pane_boundaries_frame::{
+    append_title_text, apply_attention_colors, TITLE_EDIT_CARET,
+};
 
 use crate::{
     nested_guest::NestedGuestTracker,
@@ -127,6 +129,7 @@ use crate::{
 use zellij_utils::{
     data::{Event, InputMode, ModeInfo, Palette, PaletteColor, PluginCapabilities, Style},
     errors::{ContextType, ScreenContext},
+    graphemes,
     input::get_mode_info,
     ipc::{ClientAttributes, PixelDimensions},
     nested_session::{self, NestedSessionCapability, NestedSessionMessage},
@@ -268,15 +271,6 @@ fn acme_tab_bar_style(active: bool, input_mode: Option<InputMode>) -> RcCharacte
     acme_tab_bar_style_with_colors(active, background, active_foreground, inactive_foreground)
 }
 
-fn acme_tab_bar_active_rename_name_style() -> RcCharacterStyles {
-    acme_tab_bar_style_with_colors(
-        true,
-        AnsiCode::Reset,
-        ACME_ACTIVE_TAB_BAR_FOREGROUND,
-        ACME_INACTIVE_TAB_BAR_FOREGROUND,
-    )
-}
-
 fn acme_tab_bar_style_with_colors(
     active: bool,
     background: AnsiCode,
@@ -302,16 +296,27 @@ fn acme_tab_bar_style_with_colors(
     styles
 }
 
-fn push_acme_tab_bar_text(
+/// Append a label and its first padding cell. While editing, that cell holds the caret.
+fn push_acme_tab_bar_name(
     row: &mut Vec<TerminalCharacter>,
-    text: &str,
+    name: &str,
     style: &RcCharacterStyles,
     max_width: usize,
+    editing: bool,
 ) {
-    for character in text.chars() {
-        if !push_acme_tab_bar_char(row, character, style, max_width) {
-            break;
-        }
+    let used_width: usize = row.iter().map(|cell| cell.width()).sum();
+    let available = max_width - used_width;
+    if editing {
+        // Reserve the caret first so it survives clipping at the right edge of the bar.
+        let Some(name_width) = available.checked_sub(1) else {
+            return;
+        };
+        let visible_name = graphemes::truncate_start(name, name_width, "…");
+        append_title_text(row, &visible_name, style, name_width);
+        append_title_text(row, TITLE_EDIT_CARET, style, 1);
+    } else {
+        let name_width = append_title_text(row, name, style, available);
+        append_title_text(row, " ", style, available - name_width);
     }
 }
 
@@ -6265,15 +6270,16 @@ impl Screen {
             if x >= max_cols {
                 break;
             }
+            let name_width = graphemes::display_width(&tab.name);
             let width = ACME_TAB_BUTTON_WIDTH
                 + ACME_TAB_BUTTON_NAME_SPACES
-                + tab.name.width()
+                + name_width
                 + ACME_TAB_TRAILING_SPACES;
             let square_hit_start = x.saturating_sub(1);
             let square_hit_end =
                 (x + ACME_TAB_BUTTON_WIDTH + ACME_TAB_BUTTON_NAME_SPACES).min(max_cols);
             let name_start = square_hit_end;
-            let name_end = (name_start + tab.name.width()).min(max_cols);
+            let name_end = (name_start + name_width).min(max_cols);
             segments.push(AcmeTabBarSegment {
                 square_hit_start,
                 square_start: x,
@@ -6493,7 +6499,6 @@ impl Screen {
     ) -> CharacterChunk {
         let normal_style = acme_tab_bar_style(false, input_mode);
         let active_style = acme_tab_bar_style(true, input_mode);
-        let rename_style = acme_tab_bar_active_rename_name_style();
         let tab_id_being_renamed = (input_mode == Some(InputMode::RenameTab))
             .then_some(tab_id_being_renamed.or(active_tab_id))
             .flatten();
@@ -6518,15 +6523,15 @@ impl Screen {
                     character.styles.update(apply_attention_colors);
                 }
             }
-            let name_style = if !has_attention && Some(segment.tab_id) == tab_id_being_renamed {
-                &rename_style
-            } else {
-                &style
-            };
             push_acme_tab_bar_char(&mut row, tab_button, &style, cols);
             push_acme_tab_bar_spaces(&mut row, ACME_TAB_BUTTON_NAME_SPACES, &style, cols);
-            push_acme_tab_bar_text(&mut row, &segment.name, name_style, cols);
-            push_acme_tab_bar_spaces(&mut row, 1, &style, cols);
+            push_acme_tab_bar_name(
+                &mut row,
+                &segment.name,
+                &style,
+                cols,
+                Some(segment.tab_id) == tab_id_being_renamed,
+            );
             let trailing_style = if has_attention { base_style } else { &style };
             push_acme_tab_bar_spaces(&mut row, ACME_TAB_TRAILING_SPACES - 1, trailing_style, cols);
         }

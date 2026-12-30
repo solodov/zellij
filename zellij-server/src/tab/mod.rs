@@ -6996,14 +6996,18 @@ impl Tab {
             } else {
                 None
             };
-            // The Acme find prompt draws its own caret in the title, even before the first
-            // keystroke moves the pane into scrollback.
-            let acme_find_prompt = native_acme_tab_bar_enabled(self.pane_frame_style)
-                && self.get_client_input_mode(client_id) == Some(InputMode::EnterSearch);
+            // Acme Find and tab rename draw a caret in the title instead of using the shell cursor.
+            let acme_title_input = native_acme_tab_bar_enabled(self.pane_frame_style)
+                && matches!(
+                    self.get_client_input_mode(client_id),
+                    Some(InputMode::EnterSearch | InputMode::RenameTab)
+                );
             if self.acme_context_menus.contains_key(&client_id)
                 || (self.has_focused_popup_for_client(client_id) && live_view_cursor.is_none())
-                || (acme_find_prompt && live_view_cursor.is_none())
+                || (acme_title_input && live_view_cursor.is_none())
             {
+                // Invalidate the cached cursor so leaving the prompt shows it even if it hasn't moved.
+                self.cursor_positions_and_shape.remove(&client_id);
                 output.set_client_cursor(client_id, 0, 0, false, "");
                 output.add_post_vte_instruction_to_client(client_id, "\u{1b}[?25l");
                 continue;

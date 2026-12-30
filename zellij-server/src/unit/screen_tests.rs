@@ -1616,6 +1616,52 @@ fn acme_tab_bar_rename_modes_keep_normal_colors() {
 }
 
 #[test]
+fn acme_tab_rename_caret_replaces_padding_without_restyling_tabs() {
+    let size = Size { cols: 80, rows: 20 };
+    let screen = create_named_acme_tab_bar_screen(size, &["backend 👩‍💻", "", "logs"]);
+    let active = Some(0);
+    let normal = screen.acme_tab_bar_chunk(size.cols, active, None, Some(InputMode::Normal));
+    let segments = screen.acme_tab_bar_segments(size.cols, active);
+    for tab_id in [0, 1] {
+        let rename = screen.acme_tab_bar_chunk(
+            size.cols,
+            active,
+            Some(tab_id),
+            Some(InputMode::RenameTab),
+        );
+        assert_eq!(
+            rename.terminal_characters.len(),
+            normal.terminal_characters.len()
+        );
+        let mut col = 0;
+        for (before, after) in normal.terminal_characters.iter().zip(&rename.terminal_characters) {
+            if col == segments[tab_id].name_end {
+                assert_eq!(before.character, ' ');
+                assert_eq!(after.character, '▏');
+                assert_eq!(after.styles, before.styles);
+                assert_eq!(after.width(), before.width());
+            } else {
+                assert_eq!(after, before);
+            }
+            col += before.width();
+        }
+    }
+}
+
+#[test]
+fn acme_tab_rename_keeps_the_end_of_a_clipped_name_beside_the_caret() {
+    let size = Size { cols: 12, rows: 20 };
+    let screen = create_named_acme_tab_bar_screen(size, &["deployment-界", "logs"]);
+    let bar = screen.acme_tab_bar_chunk(size.cols, Some(0), None, Some(InputMode::RenameTab));
+    let mut text = String::new();
+    for cell in &bar.terminal_characters {
+        cell.push_text_to(&mut text);
+    }
+    assert_eq!(text, " ■ …ment-界▏");
+    assert_eq!(zellij_utils::graphemes::display_width(&text), size.cols);
+}
+
+#[test]
 fn acme_tab_bar_segments_use_static_tab_names() {
     let size = Size { cols: 80, rows: 20 };
     let client_id = 1;
