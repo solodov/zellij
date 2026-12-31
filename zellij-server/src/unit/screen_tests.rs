@@ -1036,6 +1036,7 @@ fn new_tab(screen: &mut Screen, pid: u32, tab_index: usize) {
 fn create_named_acme_tab_bar_screen(size: Size, names: &[&str]) -> Screen {
     let mut screen = create_new_screen(size, true, true);
     screen.pane_frame_style = PaneFrameStyle::Titles;
+    screen.default_keybinds = Arc::new(Config::from_default_assets().unwrap().keybinds.to_keybinds_vec());
     for (tab_id, name) in names.iter().enumerate() {
         new_tab(&mut screen, tab_id as u32 + 1, tab_id);
         screen.tabs.get_mut(&tab_id).unwrap().name = (*name).to_owned();
@@ -1066,7 +1067,7 @@ fn acme_tab_bar_segment_hit_target_separates_square_padding_from_numbered_label(
         label_end: 9,
         tab_id: 7,
         position: 2,
-        shortcut_digit: Some('3'),
+        shortcut_key: Some('3'),
         name: "tab1".to_owned(),
         active: false,
     };
@@ -1103,7 +1104,7 @@ fn acme_tab_bar_drag_target_excludes_trailing_padding() {
         label_end: 9,
         tab_id: 7,
         position: 2,
-        shortcut_digit: Some('3'),
+        shortcut_key: Some('3'),
         name: "tab1".to_owned(),
         active: false,
     };
@@ -1138,7 +1139,7 @@ fn acme_tab_drag_release_over_later_tab_moves_after_target() {
     let client_id = 1;
     let mut screen = create_named_acme_tab_bar_screen(size, &["A", "B", "C", "D"]);
     let original_order = tab_ids_by_position(&screen);
-    let segments = screen.acme_tab_bar_segments(size.cols, None);
+    let segments = screen.acme_tab_bar_segments(1, size.cols, None);
 
     screen
         .handle_acme_tab_bar_mouse_event(
@@ -1174,7 +1175,7 @@ fn acme_tab_drag_release_over_earlier_tab_moves_before_target() {
     let client_id = 1;
     let mut screen = create_named_acme_tab_bar_screen(size, &["A", "B", "C", "D"]);
     let original_order = tab_ids_by_position(&screen);
-    let segments = screen.acme_tab_bar_segments(size.cols, None);
+    let segments = screen.acme_tab_bar_segments(1, size.cols, None);
 
     screen
         .handle_acme_tab_bar_mouse_event(
@@ -1210,7 +1211,7 @@ fn acme_tab_drag_release_on_trailing_padding_does_not_reorder() {
     let client_id = 1;
     let mut screen = create_named_acme_tab_bar_screen(size, &["A", "B", "C"]);
     let original_order = tab_ids_by_position(&screen);
-    let segments = screen.acme_tab_bar_segments(size.cols, None);
+    let segments = screen.acme_tab_bar_segments(1, size.cols, None);
 
     screen
         .handle_acme_tab_bar_mouse_event(
@@ -1234,7 +1235,7 @@ fn acme_tab_square_click_without_drag_still_switches_tabs() {
     let client_id = 1;
     let mut screen = create_named_acme_tab_bar_screen(size, &["A", "B", "C"]);
     let original_order = tab_ids_by_position(&screen);
-    let segments = screen.acme_tab_bar_segments(size.cols, None);
+    let segments = screen.acme_tab_bar_segments(1, size.cols, None);
 
     screen
         .handle_acme_tab_bar_mouse_event(
@@ -1282,7 +1283,7 @@ fn acme_pane_drop_on_tab_label_moves_and_focuses_the_grabbed_pane() {
     screen.go_to_tab(1, 1).unwrap();
     let other_pane_id = add_second_tiled_pane_for_acme_drag(&mut screen);
     let grabbed_pane_id = PaneId::Terminal(1);
-    let drop_at = position_on_tab_bar(screen.acme_tab_bar_segments(size.cols, None)[2].label_start);
+    let drop_at = position_on_tab_bar(screen.acme_tab_bar_segments(1, size.cols, None)[2].label_start);
 
     screen.handle_mouse_event(MouseEvent::new_left_press_event(Position::new(1, 1)), 1);
     screen.handle_mouse_event(MouseEvent::new_left_motion_event(drop_at), 1);
@@ -1306,7 +1307,7 @@ fn acme_pane_drop_on_tab_square_closes_the_emptied_tab_without_closing_the_pane(
     let (to_pty, pty_receiver): ChannelWithContext<PtyInstruction> = channels::unbounded();
     screen.bus.senders.to_pty = Some(SenderWithContext::new(to_pty));
     let drop_at =
-        position_on_tab_bar(screen.acme_tab_bar_segments(size.cols, None)[1].square_start);
+        position_on_tab_bar(screen.acme_tab_bar_segments(1, size.cols, None)[1].square_start);
 
     screen.handle_mouse_event(MouseEvent::new_left_press_event(Position::new(1, 1)), 1);
     screen.handle_mouse_event(MouseEvent::new_left_release_event(drop_at), 1);
@@ -1330,7 +1331,7 @@ fn acme_pane_drop_in_a_tab_gap_creates_a_tab_at_the_gap() {
     let other_pane_id = add_second_tiled_pane_for_acme_drag(&mut screen);
     let (to_plugin, plugin_receiver): ChannelWithContext<PluginInstruction> = channels::unbounded();
     screen.bus.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
-    let drop_at = position_on_tab_bar(screen.acme_tab_bar_segments(size.cols, None)[0].label_end);
+    let drop_at = position_on_tab_bar(screen.acme_tab_bar_segments(1, size.cols, None)[0].label_end);
 
     screen.handle_mouse_event(MouseEvent::new_left_press_event(Position::new(1, 1)), 1);
     screen.handle_mouse_event(MouseEvent::new_left_release_event(drop_at), 1);
@@ -1409,7 +1410,7 @@ fn acme_pane_drop_does_not_strand_hidden_floating_panes() {
         .unwrap();
     source.hide_floating_panes();
     assert_eq!(source.get_selectable_floating_panes_count(), 1);
-    let drop_at = position_on_tab_bar(screen.acme_tab_bar_segments(size.cols, None)[1].label_start);
+    let drop_at = position_on_tab_bar(screen.acme_tab_bar_segments(1, size.cols, None)[1].label_start);
 
     screen.handle_mouse_event(MouseEvent::new_left_press_event(Position::new(1, 1)), 1);
     screen.handle_mouse_event(MouseEvent::new_left_release_event(drop_at), 1);
@@ -1476,7 +1477,7 @@ fn ctrl_right_click_acme_tab_square_requests_new_tab_after_clicked_tab() {
     let (to_screen, screen_receiver): ChannelWithContext<ScreenInstruction> =
         channels::unbounded();
     screen.bus.senders.to_screen = Some(SenderWithContext::new(to_screen));
-    let segments = screen.acme_tab_bar_segments(size.cols, None);
+    let segments = screen.acme_tab_bar_segments(1, size.cols, None);
     let clicked_tab_id = segments[0].tab_id;
     let mut event =
         MouseEvent::new_right_press_event(position_on_tab_bar(segments[0].square_start));
@@ -1500,7 +1501,7 @@ fn ctrl_left_click_acme_tab_digit_starts_renaming_without_switching_tabs() {
     let mut screen = create_named_acme_tab_bar_screen(size, &["A", "B", "C"]);
     screen.go_to_tab(1, client_id).unwrap();
     let active_tab_before = screen.active_tab_ids.get(&client_id).copied();
-    let segments = screen.acme_tab_bar_segments(size.cols, active_tab_before);
+    let segments = screen.acme_tab_bar_segments(1, size.cols, active_tab_before);
     let target_tab_id = segments[1].tab_id;
     let mut event = MouseEvent::new_left_press_event(position_on_tab_bar(segments[1].label_start));
     event.ctrl = true;
@@ -1523,7 +1524,7 @@ fn inactive_acme_tab_rename_input_updates_target_without_switching() {
     let mut screen = create_named_acme_tab_bar_screen(size, &["A", "B", "C"]);
     screen.go_to_tab(1, client_id).unwrap();
     let active_tab_before = screen.active_tab_ids.get(&client_id).copied();
-    let segments = screen.acme_tab_bar_segments(size.cols, active_tab_before);
+    let segments = screen.acme_tab_bar_segments(1, size.cols, active_tab_before);
     let target_tab_id = segments[1].tab_id;
     let mut event = MouseEvent::new_left_press_event(position_on_tab_bar(segments[1].label_start));
     event.ctrl = true;
@@ -1586,27 +1587,27 @@ fn acme_tab_bar_uses_steel_blue_for_commands_and_temporary_locks() {
 }
 
 #[test]
-fn acme_tab_bar_shortcut_digits_only_change_foreground() {
+fn acme_tab_bar_shortcut_keys_only_change_foreground() {
     let size = Size { cols: 80, rows: 20 };
     let screen = create_named_acme_tab_bar_screen(size, &["editor", "server"]);
     let active = Some(0);
-    for (mode, digit_foreground) in [
+    for (mode, shortcut_foreground) in [
         (InputMode::Normal, AnsiCode::RgbCode((0x8f, 0xa7, 0x86))),
         (InputMode::Tmux, AnsiCode::RgbCode((0x8f, 0x9d, 0xb7))),
     ] {
-        let bar = screen.acme_tab_bar_chunk(size.cols, active, None, mode, InputMode::Normal);
+        let bar = screen.acme_tab_bar_chunk(1, size.cols, active, None, mode, InputMode::Normal);
         let cells = &bar.terminal_characters;
-        for tab in screen.acme_tab_bar_segments(size.cols, active) {
+        for tab in screen.acme_tab_bar_segments(1, size.cols, active) {
             let title_style = acme_tab_bar_style(tab.active, mode, InputMode::Normal);
             assert_eq!(cells[tab.square_start].styles, title_style);
             assert_eq!(cells[tab.label_start + 1].styles, title_style);
             assert_eq!(cells[tab.label_start + 2].styles, title_style);
 
-            let digit = &cells[tab.label_start];
-            assert_eq!(Some(digit.character), tab.shortcut_digit);
-            let mut digit_style = title_style;
-            digit_style.update(|styles| styles.foreground = Some(digit_foreground));
-            assert_eq!(digit.styles, digit_style);
+            let shortcut = &cells[tab.label_start];
+            assert_eq!(Some(shortcut.character), tab.shortcut_key);
+            let mut shortcut_style = title_style;
+            shortcut_style.update(|styles| styles.foreground = Some(shortcut_foreground));
+            assert_eq!(shortcut.styles, shortcut_style);
         }
     }
 }
@@ -1661,10 +1662,11 @@ fn acme_tab_rename_caret_replaces_padding_without_restyling_tabs() {
     let screen = create_named_acme_tab_bar_screen(size, &["backend 👩‍💻", "", "logs"]);
     let active = Some(0);
     let normal =
-        screen.acme_tab_bar_chunk(size.cols, active, None, InputMode::Normal, InputMode::Normal);
-    let segments = screen.acme_tab_bar_segments(size.cols, active);
+        screen.acme_tab_bar_chunk(1, size.cols, active, None, InputMode::Normal, InputMode::Normal);
+    let segments = screen.acme_tab_bar_segments(1, size.cols, active);
     for tab_id in [0, 1] {
         let rename = screen.acme_tab_bar_chunk(
+            1,
             size.cols,
             active,
             Some(tab_id),
@@ -1695,6 +1697,7 @@ fn acme_tab_rename_keeps_the_end_of_a_clipped_name_beside_the_caret() {
     let size = Size { cols: 12, rows: 20 };
     let screen = create_named_acme_tab_bar_screen(size, &["deployment-界", "logs"]);
     let bar = screen.acme_tab_bar_chunk(
+        1,
         size.cols,
         Some(0),
         None,
@@ -1716,6 +1719,7 @@ fn acme_tab_bar_numbers_follow_positions_and_stop_at_nine() {
         create_named_acme_tab_bar_screen(size, &["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]);
     let render = |screen: &Screen| {
         let bar = screen.acme_tab_bar_chunk(
+            1,
             size.cols,
             screen.active_tab_ids.get(&1).copied(),
             None,
@@ -1744,6 +1748,52 @@ fn acme_tab_bar_numbers_follow_positions_and_stop_at_nine() {
 }
 
 #[test]
+fn acme_tab_bar_uses_each_clients_direct_shortcuts_for_layout_and_hits() {
+    let size = Size { cols: 100, rows: 20 };
+    let mut screen = create_named_acme_tab_bar_screen(size, &["tab"; 12]);
+    let config = Config::from_kdl(
+        r#"
+keybinds clear-defaults=true {
+    normal {
+        bind "Super 1" { GoToTab 1; }
+        bind "Super n" { GoToTab 1; }
+        bind "Super Shift e" { GoToTab 2; }
+        bind "Super i" { GoToTab 3; ToggleActiveSyncTab; }
+        bind "Super o" { GoToTab 0; }
+        bind "Alt l" { GoToTab 5; }
+        bind "Super /" { GoToTab 12; }
+    }
+    tab {
+        bind "Super e" { GoToTab 2; }
+    }
+}
+"#,
+        None,
+    )
+    .unwrap();
+    screen.client_keybinds.insert(2, Arc::new(config.keybinds.to_keybinds_vec()));
+
+    let default = screen.acme_tab_bar_segments(1, size.cols, None);
+    assert_eq!(default[0].shortcut_key, Some('1'));
+    assert_eq!(default[1].shortcut_key, Some('2'));
+
+    let custom = screen.acme_tab_bar_segments(2, size.cols, None);
+    assert_eq!(custom[0].shortcut_key, Some('n'));
+    assert!(custom[1..11].iter().all(|tab| tab.shortcut_key.is_none()));
+    let last = &custom[11];
+    assert_eq!(last.shortcut_key, Some('/'));
+    let shortcut_position = position_on_tab_bar(last.label_start);
+    assert_eq!(
+        screen.acme_tab_bar_hit_target(2, shortcut_position, size.cols),
+        Some(AcmeTabBarHitTarget::Tab { tab_id: last.tab_id, position: 11 }),
+    );
+    assert_eq!(
+        screen.acme_pane_drop_target(2, shortcut_position, size.cols),
+        Some(super::AcmePaneDropTarget::Tab(last.tab_id)),
+    );
+}
+
+#[test]
 fn acme_tab_bar_segments_use_static_tab_names() {
     let size = Size { cols: 80, rows: 20 };
     let client_id = 1;
@@ -1759,7 +1809,7 @@ fn acme_tab_bar_segments_use_static_tab_names() {
         .handle_pty_bytes(1, b"\x1b]0;shell-title\x07".to_vec())
         .unwrap();
 
-    let segments = screen.acme_tab_bar_segments(size.cols, Some(tab_id));
+    let segments = screen.acme_tab_bar_segments(1, size.cols, Some(tab_id));
     assert_eq!(segments[0].name, tab_name);
     let tab_state = screen.generate_and_report_tab_state().unwrap();
     assert_eq!(tab_state[0].name, tab_name);

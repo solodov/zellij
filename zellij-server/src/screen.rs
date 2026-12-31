@@ -56,9 +56,10 @@ mod popups;
 use log::{debug, warn};
 use zellij_utils::consts::HOST_CLIPBOARD_PASTE_REQUEST_PREFIX;
 use zellij_utils::data::{
-    BorderStyle, BorderStyleOverride, CommandOrPlugin, ContextMenuContext, ContextMenuEntry,
-    ContextMenuTarget, Direction, EventType, FloatingPaneCoordinates, GetFocusedPaneInfoResponse,
-    HiddenBars, HostTerminalThemeMode, KeyWithModifier, KeybindsVec, LayoutInfo, LayoutWithError,
+    BareKey, BorderStyle, BorderStyleOverride, CommandOrPlugin, ContextMenuContext,
+    ContextMenuEntry, ContextMenuTarget, Direction, EventType, FloatingPaneCoordinates,
+    GetFocusedPaneInfoResponse, HiddenBars, HostTerminalThemeMode, KeyModifier, KeyWithModifier,
+    KeybindsVec, LayoutInfo, LayoutWithError,
     ListPanesResponse, ListTabsResponse, NestedSessionEndReason, NestedSessionKeybinds,
     NestedSessionKeybindsError, NestedSessionKeybindsResponse, NewPanePlacement, PaneContents,
     PaneInfo, PaneListEntry, PaneManifest, PaneRenderReport, PaneScrollbackResponse,
@@ -187,7 +188,7 @@ struct AcmeTabBarSegment {
     label_end: usize,
     tab_id: usize,
     position: usize,
-    shortcut_digit: Option<char>,
+    shortcut_key: Option<char>,
     name: String,
     active: bool,
 }
@@ -6237,12 +6238,14 @@ impl Screen {
         self.pane_frame_style.draws_titles()
     }
 
-    /// Lay out tabs in screen order, with the shortcut digit inside the label's hit area.
+    /// Lay out tabs for this client, with shortcut keys inside the labels' hit areas.
     fn acme_tab_bar_segments(
         &self,
+        client_id: ClientId,
         max_cols: usize,
         active_tab_id: Option<usize>,
     ) -> Vec<AcmeTabBarSegment> {
+        let shortcuts = self.acme_tab_shortcuts(client_id);
         let mut segments = vec![];
         let mut x = ACME_TAB_BAR_LEADING_SPACES.min(max_cols);
         let mut tabs: Vec<&Tab> = self.tabs.values().collect();
@@ -6251,9 +6254,8 @@ impl Screen {
             if x >= max_cols {
                 break;
             }
-            // The default Super+digit bindings address the first nine positions, not tab IDs.
-            let shortcut_digit = b"123456789".get(tab.position).copied().map(char::from);
-            let shortcut_width = if shortcut_digit.is_some() {
+            let shortcut_key = shortcuts.get(&tab.position).copied();
+            let shortcut_width = if shortcut_key.is_some() {
                 1 + ACME_TAB_LABEL_SPACES
             } else {
                 0
@@ -6268,7 +6270,7 @@ impl Screen {
                 label_end: (label_start + label_width).min(max_cols),
                 tab_id: tab.id,
                 position: tab.position,
-                shortcut_digit,
+                shortcut_key,
                 name: tab.name.clone(),
                 active: Some(tab.id) == active_tab_id,
             });
@@ -6277,8 +6279,44 @@ impl Screen {
         segments
     }
 
+    /// Find one direct Normal-mode Super shortcut per zero-based tab position.
+    /// Using Normal even in transient modes keeps the labels from moving under the mouse.
+    fn acme_tab_shortcuts(&self, client_id: ClientId) -> BTreeMap<usize, char> {
+        let keybinds = self.client_keybinds.get(&client_id).unwrap_or(&self.default_keybinds);
+        let mut shortcuts = BTreeMap::new();
+        let Some((_, normal_bindings)) = keybinds.iter().find(|(mode, _)| *mode == InputMode::Normal)
+        else {
+            return shortcuts;
+        };
+        for (binding, actions) in normal_bindings {
+            let (BareKey::Char(key), [Action::GoToTab { index }]) =
+                (binding.bare_key, actions.as_slice())
+            else {
+                continue;
+            };
+            if binding.key_modifiers.len() != 1
+                || !binding.key_modifiers.contains(&KeyModifier::Super)
+                || !key.is_ascii_graphic()
+                || key.is_ascii_uppercase()
+            {
+                // Only show a single-cell key without extra modifiers. Uppercase implies Shift.
+                continue;
+            }
+            let Some(position) = index.checked_sub(1) else {
+                continue;
+            };
+            let preferred = shortcuts.entry(position as usize).or_insert(key);
+            // Favor non-digit hints over numeric aliases, with a stable tie-break among aliases.
+            if (key.is_ascii_digit(), key) < (preferred.is_ascii_digit(), *preferred) {
+                *preferred = key;
+            }
+        }
+        shortcuts
+    }
+
     fn acme_tab_bar_hit_target(
         &self,
+        client_id: ClientId,
         position: Position,
         max_cols: usize,
     ) -> Option<AcmeTabBarHitTarget> {
@@ -6286,13 +6324,14 @@ impl Screen {
             return None;
         }
         let column = position.column();
-        self.acme_tab_bar_segments(max_cols, None)
+        self.acme_tab_bar_segments(client_id, max_cols, None)
             .into_iter()
             .find_map(|segment| segment.hit_target_at(column))
     }
 
     fn acme_tab_bar_drag_hit_target(
         &self,
+        client_id: ClientId,
         position: Position,
         max_cols: usize,
     ) -> Option<AcmeTabBarHitTarget> {
@@ -6300,7 +6339,7 @@ impl Screen {
             return None;
         }
         let column = position.column();
-        self.acme_tab_bar_segments(max_cols, None)
+        self.acme_tab_bar_segments(client_id, max_cols, None)
             .into_iter()
             .find_map(|segment| segment.drag_target_at(column))
     }
@@ -6309,6 +6348,7 @@ impl Screen {
     /// visible tab, or at the end if there is no tab to their right.
     fn acme_pane_drop_target(
         &self,
+        client_id: ClientId,
         position: Position,
         max_cols: usize,
     ) -> Option<AcmePaneDropTarget> {
@@ -6316,7 +6356,7 @@ impl Screen {
         if !self.acme_tab_bar_enabled() || position.line() != 0 || column >= max_cols {
             return None;
         }
-        for segment in self.acme_tab_bar_segments(max_cols, None) {
+        for segment in self.acme_tab_bar_segments(client_id, max_cols, None) {
             if column < segment.square_start {
                 return Some(AcmePaneDropTarget::Gap(NewTabPlacement::BeforeTabId(
                     segment.tab_id,
@@ -6337,7 +6377,7 @@ impl Screen {
         client_id: ClientId,
     ) -> Result<bool> {
         let max_cols = self.size_for_client(Some(client_id)).cols;
-        let Some(target) = self.acme_pane_drop_target(position, max_cols) else {
+        let Some(target) = self.acme_pane_drop_target(client_id, position, max_cols) else {
             return Ok(false);
         };
         let source = self.get_active_tab(client_id)?;
@@ -6447,6 +6487,7 @@ impl Screen {
             .unwrap_or(self.default_mode_info.mode);
         let tab_id_being_renamed = self.rename_tab_targets.get(&client_id).copied();
         let chunk = self.acme_tab_bar_chunk(
+            client_id,
             size.cols,
             active_tab_id,
             tab_id_being_renamed,
@@ -6458,9 +6499,10 @@ impl Screen {
             .with_context(err_context)
     }
 
-    /// Render one client's tab bar. Shortcut digits are muted unless the tab needs attention.
+    /// Render one client's tab bar. Shortcut keys are muted unless the tab needs attention.
     fn acme_tab_bar_chunk(
         &self,
+        client_id: ClientId,
         cols: usize,
         active_tab_id: Option<usize>,
         tab_id_being_renamed: Option<usize>,
@@ -6480,7 +6522,7 @@ impl Screen {
         let mut row = vec![];
         push_acme_tab_bar_spaces(&mut row, ACME_TAB_BAR_LEADING_SPACES, &normal_style, cols);
 
-        for segment in self.acme_tab_bar_segments(cols, active_tab_id) {
+        for segment in self.acme_tab_bar_segments(client_id, cols, active_tab_id) {
             let tab_button = if segment.active {
                 ACME_ACTIVE_TAB_BUTTON
             } else {
@@ -6500,12 +6542,12 @@ impl Screen {
             }
             push_acme_tab_bar_char(&mut row, tab_button, &style, cols);
             push_acme_tab_bar_spaces(&mut row, ACME_TAB_LABEL_SPACES, &style, cols);
-            if let Some(digit) = segment.shortcut_digit {
-                let mut digit_style = style.clone();
+            if let Some(shortcut_key) = segment.shortcut_key {
+                let mut shortcut_style = style.clone();
                 if !has_attention {
-                    digit_style.update(|styles| styles.foreground = Some(shortcut_foreground));
+                    shortcut_style.update(|styles| styles.foreground = Some(shortcut_foreground));
                 }
-                push_acme_tab_bar_char(&mut row, digit, &digit_style, cols);
+                push_acme_tab_bar_char(&mut row, shortcut_key, &shortcut_style, cols);
                 push_acme_tab_bar_spaces(&mut row, ACME_TAB_LABEL_SPACES, &style, cols);
             }
             push_acme_tab_bar_name(
@@ -6533,7 +6575,7 @@ impl Screen {
             return self.handle_acme_tab_drag_mouse_event(event, client_id);
         }
         let max_cols = self.size_for_client(Some(client_id)).cols;
-        let target = self.acme_tab_bar_hit_target(event.position, max_cols);
+        let target = self.acme_tab_bar_hit_target(client_id, event.position, max_cols);
         let is_buttonless_motion = event.event_type == MouseEventType::Motion
             && !event.left
             && !event.right
@@ -6629,7 +6671,7 @@ impl Screen {
         }
 
         let max_cols = self.size_for_client(Some(client_id)).cols;
-        let Some(target) = self.acme_tab_bar_drag_hit_target(position, max_cols) else {
+        let Some(target) = self.acme_tab_bar_drag_hit_target(client_id, position, max_cols) else {
             return Ok(());
         };
         let target_tab_id = match target {
