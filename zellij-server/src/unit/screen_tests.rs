@@ -4,6 +4,7 @@ use super::{
     ACME_ACTIVE_TAB_BAR_FOREGROUND, ACME_INACTIVE_TAB_BAR_FOREGROUND, ACME_TAB_BAR_BACKGROUND,
 };
 use crate::panes::kitty_graphics::{KittyHostCapability, KittyImageStore};
+use crate::panes::terminal_character::AnsiCode;
 use crate::panes::PaneId;
 use crate::ui::pane_boundaries_frame::{
     ACME_COMMAND_BACKGROUND, ACME_COMMAND_FOREGROUND, ACME_INACTIVE_COMMAND_FOREGROUND,
@@ -1031,6 +1032,7 @@ fn new_tab(screen: &mut Screen, pid: u32, tab_index: usize) {
         .expect("TEST");
 }
 
+/// Create a screen with one native Acme tab per name, in the given order.
 fn create_named_acme_tab_bar_screen(size: Size, names: &[&str]) -> Screen {
     let mut screen = create_new_screen(size, true, true);
     screen.pane_frame_style = PaneFrameStyle::Titles;
@@ -1056,15 +1058,15 @@ fn position_on_tab_bar(column: usize) -> Position {
 }
 
 #[test]
-fn acme_tab_bar_segment_hit_target_treats_square_padding_as_square() {
+fn acme_tab_bar_segment_hit_target_separates_square_padding_from_numbered_label() {
     let segment = AcmeTabBarSegment {
         square_hit_start: 0,
         square_start: 1,
-        square_hit_end: 3,
-        name_start: 3,
-        name_end: 7,
+        label_start: 3,
+        label_end: 9,
         tab_id: 7,
         position: 2,
+        shortcut_digit: Some('3'),
         name: "tab1".to_owned(),
         active: false,
     };
@@ -1078,7 +1080,7 @@ fn acme_tab_bar_segment_hit_target_treats_square_padding_as_square() {
             })
         );
     }
-    for column in 3..7 {
+    for column in 3..9 {
         assert_eq!(
             segment.hit_target_at(column),
             Some(AcmeTabBarHitTarget::Tab {
@@ -1087,7 +1089,7 @@ fn acme_tab_bar_segment_hit_target_treats_square_padding_as_square() {
             })
         );
     }
-    for column in [7, 8, 9] {
+    for column in [9, 10, 11] {
         assert_eq!(segment.hit_target_at(column), None);
     }
 }
@@ -1097,11 +1099,11 @@ fn acme_tab_bar_drag_target_excludes_trailing_padding() {
     let segment = AcmeTabBarSegment {
         square_hit_start: 0,
         square_start: 1,
-        square_hit_end: 3,
-        name_start: 3,
-        name_end: 7,
+        label_start: 3,
+        label_end: 9,
         tab_id: 7,
         position: 2,
+        shortcut_digit: Some('3'),
         name: "tab1".to_owned(),
         active: false,
     };
@@ -1116,7 +1118,7 @@ fn acme_tab_bar_drag_target_excludes_trailing_padding() {
             })
         );
     }
-    for column in 3..7 {
+    for column in 3..9 {
         assert_eq!(
             segment.drag_target_at(column),
             Some(AcmeTabBarHitTarget::Tab {
@@ -1125,7 +1127,7 @@ fn acme_tab_bar_drag_target_excludes_trailing_padding() {
             })
         );
     }
-    for column in [7, 8, 9] {
+    for column in [9, 10, 11] {
         assert_eq!(segment.drag_target_at(column), None);
     }
 }
@@ -1146,7 +1148,7 @@ fn acme_tab_drag_release_over_later_tab_moves_after_target() {
         .unwrap();
     screen
         .handle_acme_tab_bar_mouse_event(
-            &MouseEvent::new_left_release_event(position_on_tab_bar(segments[2].name_start)),
+            &MouseEvent::new_left_release_event(position_on_tab_bar(segments[2].label_start)),
             client_id,
         )
         .unwrap();
@@ -1182,7 +1184,7 @@ fn acme_tab_drag_release_over_earlier_tab_moves_before_target() {
         .unwrap();
     screen
         .handle_acme_tab_bar_mouse_event(
-            &MouseEvent::new_left_release_event(position_on_tab_bar(segments[1].name_start)),
+            &MouseEvent::new_left_release_event(position_on_tab_bar(segments[1].label_start)),
             client_id,
         )
         .unwrap();
@@ -1218,7 +1220,7 @@ fn acme_tab_drag_release_on_trailing_padding_does_not_reorder() {
         .unwrap();
     screen
         .handle_acme_tab_bar_mouse_event(
-            &MouseEvent::new_left_release_event(position_on_tab_bar(segments[2].name_end)),
+            &MouseEvent::new_left_release_event(position_on_tab_bar(segments[2].label_end)),
             client_id,
         )
         .unwrap();
@@ -1274,13 +1276,13 @@ fn add_second_tiled_pane_for_acme_drag(screen: &mut Screen) -> PaneId {
 }
 
 #[test]
-fn acme_pane_drop_on_tab_name_moves_and_focuses_the_grabbed_pane() {
+fn acme_pane_drop_on_tab_label_moves_and_focuses_the_grabbed_pane() {
     let size = Size { cols: 80, rows: 20 };
     let mut screen = create_named_acme_tab_bar_screen(size, &["A", "B", "C"]);
     screen.go_to_tab(1, 1).unwrap();
     let other_pane_id = add_second_tiled_pane_for_acme_drag(&mut screen);
     let grabbed_pane_id = PaneId::Terminal(1);
-    let drop_at = position_on_tab_bar(screen.acme_tab_bar_segments(size.cols, None)[2].name_start);
+    let drop_at = position_on_tab_bar(screen.acme_tab_bar_segments(size.cols, None)[2].label_start);
 
     screen.handle_mouse_event(MouseEvent::new_left_press_event(Position::new(1, 1)), 1);
     screen.handle_mouse_event(MouseEvent::new_left_motion_event(drop_at), 1);
@@ -1328,7 +1330,7 @@ fn acme_pane_drop_in_a_tab_gap_creates_a_tab_at_the_gap() {
     let other_pane_id = add_second_tiled_pane_for_acme_drag(&mut screen);
     let (to_plugin, plugin_receiver): ChannelWithContext<PluginInstruction> = channels::unbounded();
     screen.bus.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
-    let drop_at = position_on_tab_bar(screen.acme_tab_bar_segments(size.cols, None)[0].name_end);
+    let drop_at = position_on_tab_bar(screen.acme_tab_bar_segments(size.cols, None)[0].label_end);
 
     screen.handle_mouse_event(MouseEvent::new_left_press_event(Position::new(1, 1)), 1);
     screen.handle_mouse_event(MouseEvent::new_left_release_event(drop_at), 1);
@@ -1407,7 +1409,7 @@ fn acme_pane_drop_does_not_strand_hidden_floating_panes() {
         .unwrap();
     source.hide_floating_panes();
     assert_eq!(source.get_selectable_floating_panes_count(), 1);
-    let drop_at = position_on_tab_bar(screen.acme_tab_bar_segments(size.cols, None)[1].name_start);
+    let drop_at = position_on_tab_bar(screen.acme_tab_bar_segments(size.cols, None)[1].label_start);
 
     screen.handle_mouse_event(MouseEvent::new_left_press_event(Position::new(1, 1)), 1);
     screen.handle_mouse_event(MouseEvent::new_left_release_event(drop_at), 1);
@@ -1492,7 +1494,7 @@ fn ctrl_right_click_acme_tab_square_requests_new_tab_after_clicked_tab() {
 }
 
 #[test]
-fn ctrl_left_click_acme_tab_starts_renaming_without_switching_tabs() {
+fn ctrl_left_click_acme_tab_digit_starts_renaming_without_switching_tabs() {
     let size = Size { cols: 80, rows: 20 };
     let client_id = 1;
     let mut screen = create_named_acme_tab_bar_screen(size, &["A", "B", "C"]);
@@ -1500,7 +1502,7 @@ fn ctrl_left_click_acme_tab_starts_renaming_without_switching_tabs() {
     let active_tab_before = screen.active_tab_ids.get(&client_id).copied();
     let segments = screen.acme_tab_bar_segments(size.cols, active_tab_before);
     let target_tab_id = segments[1].tab_id;
-    let mut event = MouseEvent::new_left_press_event(position_on_tab_bar(segments[1].name_start));
+    let mut event = MouseEvent::new_left_press_event(position_on_tab_bar(segments[1].label_start));
     event.ctrl = true;
 
     assert!(screen
@@ -1523,7 +1525,7 @@ fn inactive_acme_tab_rename_input_updates_target_without_switching() {
     let active_tab_before = screen.active_tab_ids.get(&client_id).copied();
     let segments = screen.acme_tab_bar_segments(size.cols, active_tab_before);
     let target_tab_id = segments[1].tab_id;
-    let mut event = MouseEvent::new_left_press_event(position_on_tab_bar(segments[1].name_start));
+    let mut event = MouseEvent::new_left_press_event(position_on_tab_bar(segments[1].label_start));
     event.ctrl = true;
     screen
         .handle_acme_tab_bar_mouse_event(&event, client_id)
@@ -1580,6 +1582,32 @@ fn acme_tab_bar_uses_steel_blue_for_commands_and_temporary_locks() {
         assert_eq!(active_style.foreground, Some(ACME_COMMAND_FOREGROUND));
         assert_eq!(inactive_style.background, Some(ACME_COMMAND_BACKGROUND));
         assert_eq!(inactive_style.foreground, Some(ACME_INACTIVE_COMMAND_FOREGROUND));
+    }
+}
+
+#[test]
+fn acme_tab_bar_shortcut_digits_only_change_foreground() {
+    let size = Size { cols: 80, rows: 20 };
+    let screen = create_named_acme_tab_bar_screen(size, &["editor", "server"]);
+    let active = Some(0);
+    for (mode, digit_foreground) in [
+        (InputMode::Normal, AnsiCode::RgbCode((0x8f, 0xa7, 0x86))),
+        (InputMode::Tmux, AnsiCode::RgbCode((0x8f, 0x9d, 0xb7))),
+    ] {
+        let bar = screen.acme_tab_bar_chunk(size.cols, active, None, mode, InputMode::Normal);
+        let cells = &bar.terminal_characters;
+        for tab in screen.acme_tab_bar_segments(size.cols, active) {
+            let title_style = acme_tab_bar_style(tab.active, mode, InputMode::Normal);
+            assert_eq!(cells[tab.square_start].styles, title_style);
+            assert_eq!(cells[tab.label_start + 1].styles, title_style);
+            assert_eq!(cells[tab.label_start + 2].styles, title_style);
+
+            let digit = &cells[tab.label_start];
+            assert_eq!(Some(digit.character), tab.shortcut_digit);
+            let mut digit_style = title_style;
+            digit_style.update(|styles| styles.foreground = Some(digit_foreground));
+            assert_eq!(digit.styles, digit_style);
+        }
     }
 }
 
@@ -1649,7 +1677,7 @@ fn acme_tab_rename_caret_replaces_padding_without_restyling_tabs() {
         );
         let mut col = 0;
         for (before, after) in normal.terminal_characters.iter().zip(&rename.terminal_characters) {
-            if col == segments[tab_id].name_end {
+            if col == segments[tab_id].label_end {
                 assert_eq!(before.character, ' ');
                 assert_eq!(after.character, '▏');
                 assert_eq!(after.styles, before.styles);
@@ -1677,8 +1705,42 @@ fn acme_tab_rename_keeps_the_end_of_a_clipped_name_beside_the_caret() {
     for cell in &bar.terminal_characters {
         cell.push_text_to(&mut text);
     }
-    assert_eq!(text, " ■ …ment-界▏");
+    assert_eq!(text, " ■ 1 …nt-界▏");
     assert_eq!(zellij_utils::graphemes::display_width(&text), size.cols);
+}
+
+#[test]
+fn acme_tab_bar_numbers_follow_positions_and_stop_at_nine() {
+    let size = Size { cols: 80, rows: 20 };
+    let mut screen =
+        create_named_acme_tab_bar_screen(size, &["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]);
+    let render = |screen: &Screen| {
+        let bar = screen.acme_tab_bar_chunk(
+            size.cols,
+            screen.active_tab_ids.get(&1).copied(),
+            None,
+            InputMode::Normal,
+            InputMode::Normal,
+        );
+        let mut text = String::new();
+        for cell in &bar.terminal_characters {
+            cell.push_text_to(&mut text);
+        }
+        text.trim_end().to_owned()
+    };
+
+    screen.go_to_tab(10, 1).unwrap();
+    assert_eq!(
+        render(&screen),
+        " □ 1 A  □ 2 B  □ 3 C  □ 4 D  □ 5 E  □ 6 F  □ 7 G  □ 8 H  □ 9 I  ■ J"
+    );
+
+    assert!(screen.move_tab_to_position(9, 0));
+    screen.go_to_tab(2, 1).unwrap();
+    assert_eq!(
+        render(&screen),
+        " □ 1 J  ■ 2 A  □ 3 B  □ 4 C  □ 5 D  □ 6 E  □ 7 F  □ 8 G  □ 9 H  □ I"
+    );
 }
 
 #[test]

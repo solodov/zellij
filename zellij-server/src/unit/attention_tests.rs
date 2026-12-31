@@ -154,6 +154,7 @@ fn tab_attention_recolors_only_the_label_without_changing_geometry() {
         for cols in [1, 5, 9, 40] {
             screen.tabs.get_mut(&0).unwrap().set_pane_attention(PaneId::Terminal(2), false);
             let segments_before = screen.acme_tab_bar_segments(cols, Some(active_tab));
+            let highlight_end = segments_before.first().map_or(0, |tab| tab.label_end + 1);
             let normal = screen.acme_tab_bar_chunk(
                 cols,
                 Some(active_tab),
@@ -177,7 +178,7 @@ fn tab_attention_recolors_only_the_label_without_changing_geometry() {
                 assert_eq!(before.width(), after.width());
                 assert_eq!(before.styles.bold, after.styles.bold);
                 assert_eq!(before.styles.underline, after.styles.underline);
-                if cols > 1 && column < 9 {
+                if column < highlight_end {
                     assert_eq!(after.styles.background, Some(ATTENTION_BACKGROUND));
                     assert_eq!(after.styles.foreground, Some(ATTENTION_FOREGROUND));
                 } else {
@@ -188,6 +189,7 @@ fn tab_attention_recolors_only_the_label_without_changing_geometry() {
     }
     let active = screen.acme_tab_bar_chunk(40, Some(0), None, InputMode::Tmux, InputMode::Normal);
     assert_eq!(active.terminal_characters[1].character, '■');
+    assert_eq!(active.terminal_characters[3].character, '1');
     assert_eq!(active.terminal_characters[3].styles.bold, Some(AnsiCode::On));
     assert_eq!(active.terminal_characters[3].styles.background, Some(ATTENTION_BACKGROUND));
 }

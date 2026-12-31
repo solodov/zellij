@@ -10,7 +10,7 @@ fn acme_titles_and_explicit_pane_close_work_in_a_live_session() {
     );
     zellij.expect_pty_spawn().output(b"acme prompt\r\n$ ");
     zellij.wait_until("Acme tab and pane titles rendered", |grid| {
-        grid.contains("■ tab1") && grid.contains("■ Pane #1") && grid.contains("acme prompt")
+        grid.contains("■ 1 tab1") && grid.contains("■ Pane #1") && grid.contains("acme prompt")
     });
 
     zellij.save_session();
@@ -28,11 +28,33 @@ fn acme_titles_and_explicit_pane_close_work_in_a_live_session() {
 }
 
 #[test]
+fn acme_tab_numbers_match_the_super_shortcuts() {
+    let mut zellij = start_session("pane_frame_style \"titles\"");
+    zellij.expect_pty_spawn().output(b"first tab");
+    zellij.wait_until("the first tab is ready", |grid| {
+        grid.contains("■ 1 tab1") && grid.contains("first tab")
+    });
+
+    zellij.send_stdin(&keys::ctrl('t'));
+    zellij.send_stdin(&keys::key('n'));
+    zellij.expect_pty_spawn().output(b"second tab");
+    zellij.wait_until("both numbered tabs are visible", |grid| {
+        grid.contains("□ 1 tab1") && grid.contains("■ 2 tab2") && grid.contains("second tab")
+    });
+
+    zellij.send_stdin(b"\x1b[49;9u"); // Kitty encoding of Super+1.
+    zellij.wait_until("Super+1 activated the tab labeled 1", |grid| {
+        grid.contains("■ 1 tab1") && grid.contains("□ 2 tab2") && grid.contains("first tab")
+    });
+    zellij.quit();
+}
+
+#[test]
 fn full_frames_keep_the_stock_pane_layout() {
     let mut zellij = start_session("pane_frame_style \"full\"");
     zellij.expect_pty_spawn().output(b"stock prompt\r\n$ ");
     zellij.wait_until("full frame rendered without Acme tab controls", |grid| {
-        grid.contains("┌") && grid.contains("stock prompt") && !grid.contains("■ tab1")
+        grid.contains("┌") && grid.contains("stock prompt") && !grid.contains("■ 1 tab1")
     });
     zellij.quit();
 }

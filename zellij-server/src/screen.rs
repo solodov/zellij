@@ -141,12 +141,14 @@ use crate::mobile_web::MobileWebPrefs;
 const ACME_TAB_BAR_BACKGROUND: AnsiCode = AnsiCode::RgbCode((0xe4, 0xf6, 0xd3));
 const ACME_ACTIVE_TAB_BAR_FOREGROUND: AnsiCode = AnsiCode::RgbCode((0x1f, 0x5b, 0x2a));
 const ACME_INACTIVE_TAB_BAR_FOREGROUND: AnsiCode = AnsiCode::RgbCode((0x4f, 0x7c, 0x55));
+const ACME_TAB_SHORTCUT_FOREGROUND: AnsiCode = AnsiCode::RgbCode((0x8f, 0xa7, 0x86));
+const ACME_COMMAND_TAB_SHORTCUT_FOREGROUND: AnsiCode = AnsiCode::RgbCode((0x8f, 0x9d, 0xb7));
 const ACME_ACTIVE_TAB_BUTTON: char = '■';
 const ACME_INACTIVE_TAB_BUTTON: char = '□';
 const ACME_TAB_BAR_Z_INDEX: usize = usize::MAX;
 const ACME_TAB_BAR_LEADING_SPACES: usize = 1;
 const ACME_TAB_BUTTON_WIDTH: usize = 1;
-const ACME_TAB_BUTTON_NAME_SPACES: usize = 1;
+const ACME_TAB_LABEL_SPACES: usize = 1;
 const ACME_TAB_TRAILING_SPACES: usize = 2;
 const ACME_TAB_DRAG_THRESHOLD: usize = 1;
 
@@ -181,23 +183,23 @@ enum AcmePaneDropTarget {
 struct AcmeTabBarSegment {
     square_hit_start: usize,
     square_start: usize,
-    square_hit_end: usize,
-    name_start: usize,
-    name_end: usize,
+    label_start: usize,
+    label_end: usize,
     tab_id: usize,
     position: usize,
+    shortcut_digit: Option<char>,
     name: String,
     active: bool,
 }
 
 impl AcmeTabBarSegment {
     fn hit_target_at(&self, column: usize) -> Option<AcmeTabBarHitTarget> {
-        if column >= self.square_hit_start && column < self.square_hit_end {
+        if column >= self.square_hit_start && column < self.label_start {
             Some(AcmeTabBarHitTarget::TabSquare {
                 tab_id: self.tab_id,
                 position: self.position,
             })
-        } else if column >= self.name_start && column < self.name_end {
+        } else if column >= self.label_start && column < self.label_end {
             Some(AcmeTabBarHitTarget::Tab {
                 tab_id: self.tab_id,
                 position: self.position,
@@ -207,21 +209,12 @@ impl AcmeTabBarSegment {
         }
     }
 
-    /// Hit target used for drag release; excludes trailing tab padding.
+    /// Like a click target, but leaves the padding before the square available as a drop gap.
     fn drag_target_at(&self, column: usize) -> Option<AcmeTabBarHitTarget> {
-        if column >= self.square_start && column < self.name_start {
-            Some(AcmeTabBarHitTarget::TabSquare {
-                tab_id: self.tab_id,
-                position: self.position,
-            })
-        } else if column >= self.name_start && column < self.name_end {
-            Some(AcmeTabBarHitTarget::Tab {
-                tab_id: self.tab_id,
-                position: self.position,
-            })
-        } else {
-            None
+        if column < self.square_start {
+            return None;
         }
+        self.hit_target_at(column)
     }
 }
 
@@ -6244,6 +6237,7 @@ impl Screen {
         self.pane_frame_style.draws_titles()
     }
 
+    /// Lay out tabs in screen order, with the shortcut digit inside the label's hit area.
     fn acme_tab_bar_segments(
         &self,
         max_cols: usize,
@@ -6257,28 +6251,28 @@ impl Screen {
             if x >= max_cols {
                 break;
             }
-            let name_width = graphemes::display_width(&tab.name);
-            let width = ACME_TAB_BUTTON_WIDTH
-                + ACME_TAB_BUTTON_NAME_SPACES
-                + name_width
-                + ACME_TAB_TRAILING_SPACES;
-            let square_hit_start = x.saturating_sub(1);
-            let square_hit_end =
-                (x + ACME_TAB_BUTTON_WIDTH + ACME_TAB_BUTTON_NAME_SPACES).min(max_cols);
-            let name_start = square_hit_end;
-            let name_end = (name_start + name_width).min(max_cols);
+            // The default Super+digit bindings address the first nine positions, not tab IDs.
+            let shortcut_digit = b"123456789".get(tab.position).copied().map(char::from);
+            let shortcut_width = if shortcut_digit.is_some() {
+                1 + ACME_TAB_LABEL_SPACES
+            } else {
+                0
+            };
+            let label_offset = ACME_TAB_BUTTON_WIDTH + ACME_TAB_LABEL_SPACES;
+            let label_width = shortcut_width + graphemes::display_width(&tab.name);
+            let label_start = (x + label_offset).min(max_cols);
             segments.push(AcmeTabBarSegment {
-                square_hit_start,
+                square_hit_start: x.saturating_sub(1),
                 square_start: x,
-                square_hit_end,
-                name_start,
-                name_end,
+                label_start,
+                label_end: (label_start + label_width).min(max_cols),
                 tab_id: tab.id,
                 position: tab.position,
+                shortcut_digit,
                 name: tab.name.clone(),
                 active: Some(tab.id) == active_tab_id,
             });
-            x += width;
+            x += label_offset + label_width + ACME_TAB_TRAILING_SPACES;
         }
         segments
     }
@@ -6464,6 +6458,7 @@ impl Screen {
             .with_context(err_context)
     }
 
+    /// Render one client's tab bar. Shortcut digits are muted unless the tab needs attention.
     fn acme_tab_bar_chunk(
         &self,
         cols: usize,
@@ -6474,6 +6469,11 @@ impl Screen {
     ) -> CharacterChunk {
         let normal_style = acme_tab_bar_style(false, input_mode, base_mode);
         let active_style = acme_tab_bar_style(true, input_mode, base_mode);
+        let shortcut_foreground = if acme_uses_command_colors(input_mode, base_mode) {
+            ACME_COMMAND_TAB_SHORTCUT_FOREGROUND
+        } else {
+            ACME_TAB_SHORTCUT_FOREGROUND
+        };
         let tab_id_being_renamed = (input_mode == InputMode::RenameTab)
             .then_some(tab_id_being_renamed.or(active_tab_id))
             .flatten();
@@ -6499,7 +6499,15 @@ impl Screen {
                 }
             }
             push_acme_tab_bar_char(&mut row, tab_button, &style, cols);
-            push_acme_tab_bar_spaces(&mut row, ACME_TAB_BUTTON_NAME_SPACES, &style, cols);
+            push_acme_tab_bar_spaces(&mut row, ACME_TAB_LABEL_SPACES, &style, cols);
+            if let Some(digit) = segment.shortcut_digit {
+                let mut digit_style = style.clone();
+                if !has_attention {
+                    digit_style.update(|styles| styles.foreground = Some(shortcut_foreground));
+                }
+                push_acme_tab_bar_char(&mut row, digit, &digit_style, cols);
+                push_acme_tab_bar_spaces(&mut row, ACME_TAB_LABEL_SPACES, &style, cols);
+            }
             push_acme_tab_bar_name(
                 &mut row,
                 &segment.name,
